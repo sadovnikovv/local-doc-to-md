@@ -7,7 +7,7 @@ from, and every page that deserves a human look is listed separately.
 
 No LLM, no cloud API, no network requests: documents never leave the machine.
 
-> License: **not chosen yet** (all rights reserved by default). See [License](#license).
+> License: **AGPL-3.0-or-later** (see [LICENSE](LICENSE) and the [License](#license) section).
 
 ## What it does
 
@@ -325,15 +325,15 @@ are only for this machine and these synthetic files; they are not a promise abou
 
 ## License
 
-**Not decided yet.** The repository has no `LICENSE` file until the licence is chosen.
-Options to consider:
+**AGPL-3.0-or-later** - see [LICENSE](LICENSE). The licence is compatible with PyMuPDF's AGPL terms:
+whoever distributes or runs a modified version as a network service must publish the source. Artifex
+also sells a commercial PyMuPDF licence if AGPL is not acceptable for a particular use.
 
-- **AGPL-3.0** (compatible with PyMuPDF's AGPL terms): safest legal choice while the code imports
-  `pymupdf`; people who run a modified version as a service must share the source. Artifex also sells
-  a commercial PyMuPDF licence if AGPL is not acceptable.
-- **MIT / Apache-2.0 / BSD**: easy for others to reuse, but PyMuPDF itself stays AGPL or commercial -
-  the combined work would rely on AGPL terms anyway, so a permissive licence here needs a legal check
-  or a different PDF engine (and the engine change was not done).
-- The code was written for this repository; no third-party source files were copied in, so no foreign
-  copyright headers are needed. Tesseract language models are downloaded separately and are not part
-  of the repository.
+Dependencies keep their own licences (table above): `pymupdf` AGPL-3.0 / commercial, `Pillow` MIT-CMU,
+`python-docx` MIT, `lxml` BSD-3-Clause, `pytesseract` Apache-2.0 (declared, not imported), Tesseract
+Apache-2.0, poppler `pdftotext` GPL (separate program, called via a process, not linked).
+Enabling `--pdftotext` on a machine distributes nothing; if you redistribute a bundled binary, check
+poppler's GPL obligations separately.
+
+The code was written for this repository; no third-party source files were copied. Tesseract language
+models are installed by the user and are not part of the repository.
