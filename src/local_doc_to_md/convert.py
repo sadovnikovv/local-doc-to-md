@@ -14,16 +14,15 @@ from . import result as R
 from .config import SUPPORTED_EXTENSIONS, Settings
 from .docx_conv import DocxConverter
 from .html_conv import html_to_markdown
+from .ocr import OCR, OCRUnavailable, clean_ocr
+from .pdf import PdfConverter, _recognize_with_rotation, find_pdftotext
+from .storage import (SCHEMA_VERSION, Existing, Fingerprint, atomic_write_json, atomic_write_text,
+                      check_existing, fingerprint, settings_key)
 from PIL import Image
-from .ocr import OCR
-from .pdf import PdfConverter, _recognize_with_rotation
-from .storage import (SCHEMA_VERSION, Existing, atomic_write_json, atomic_write_text, check_existing,
-                      fingerprint, settings_key)
 
 IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp")
 # Files picked up from folders: convertible formats plus a few common ones that get a report row.
 FOLDER_EXTENSIONS = SUPPORTED_EXTENSIONS + (".doc", ".rtf", ".xlsx", ".xls", ".odt", ".eml")
-HEADER_RESERVE = 4000  # characters reserved at the top of a Markdown file for its header
 
 
 @dataclass
@@ -84,9 +83,15 @@ def _finalize(doc: R.ConvertedDocument, ext: str) -> R.ConvertedDocument:
     if ext == ".pdf":
         doc.method = _method_summary(doc)
         bad = [r.kind for r in doc.rows if r.number > 0 and r.kind not in (R.LAYER, R.OCR, R.EMPTY_LAYER)]
-        doc.status = R.REVIEW if bad else R.OK
+        if bad or not doc.images_ok or doc.status == R.REVIEW:
+            doc.status = R.REVIEW
+        else:
+            doc.status = R.OK
+    elif doc.status == R.OK and not doc.images_ok:
+        # DOCX with an embedded image that OCR could not handle (unless embedded OCR is switched off)
+        doc.status = R.REVIEW
     if doc.notes:
-        doc.note = "; ".join(n for n in doc.notes if n)
+        doc.note = "; ".join(doc.notes)
     return doc
 
 
@@ -113,6 +118,7 @@ def _run_memory(p: Path, settings: Settings, ocr: OCR, sink: "Collector") -> R.C
             finally:
                 conv.close()
             doc.rows, doc.notes = inner.rows, conv.notes
+            doc.blocks = inner.blocks          # per-image OCR status (recognised / short / failed / ...)
             bits = ["python-docx (paragraphs, tables)"]
             if conv.table_count:
                 bits.append("%d table(s)" % conv.table_count)
@@ -133,19 +139,23 @@ def _run_memory(p: Path, settings: Settings, ocr: OCR, sink: "Collector") -> R.C
             if not ocr.available:
                 doc.status, doc.error = R.ERROR, "image file needs OCR: " + ocr.status.error
             else:
-                with tempfile.TemporaryDirectory(prefix="ldm_img_") as td:
-                    img_path = os.path.join(td, "image.png")
-                    with Image.open(p) as im:
-                        im.convert("RGB").save(img_path)
-                    text = _recognize_with_rotation(img_path, ocr, settings, td, "img")
-                sink.write(text)
-                if not text.strip():
-                    doc.status, doc.note = R.REVIEW, "no text recognised in the image"
-                elif len(text.strip()) < settings.min_ocr_chars:
-                    doc.status, doc.note = R.REVIEW, "short OCR result"
+                try:
+                    with tempfile.TemporaryDirectory(prefix="ldm_img_") as td:
+                        img_path = os.path.join(td, "image.png")
+                        with Image.open(p) as im:
+                            im.convert("RGB").save(img_path)
+                        text = _recognize_with_rotation(img_path, ocr, settings, td, "img")
+                except OCRUnavailable as exc:
+                    doc.status, doc.error = R.ERROR, "OCR failed: %s" % exc
                 else:
-                    doc.status = R.OK
-                    doc.note = "OCR of an image file - verify against the original"
+                    sink.write(text)
+                    if not text.strip():
+                        doc.status, doc.note = R.REVIEW, "no text recognised in the image"
+                    elif len(text.strip()) < settings.min_ocr_chars:
+                        doc.status, doc.note = R.REVIEW, "short OCR result"
+                    else:
+                        doc.status = R.OK
+                        doc.note = "OCR of an image file - verify against the original"
         elif ext == ".doc":
             doc.method = "unsupported"
             doc.error = "legacy .doc is not supported - save it as .docx first"
@@ -320,16 +330,6 @@ def _walk(root: Path, out_dir: Path, recursive: bool) -> list[Path]:
     return files
 
 
-def _body_stream(doc: R.ConvertedDocument) -> Iterable[str]:
-    for row in doc.rows:
-        for b in row.blocks:
-            if b.text:
-                yield b.text
-                yield "\n"
-    if not any(b.text for r in doc.rows for b in r.blocks) and doc.body:
-        yield doc.body
-
-
 def _final_stats(doc: R.ConvertedDocument, ocr: OCR) -> None:
     doc.stats.ocr_calls = ocr.calls
     doc.stats.pages = len([r for r in doc.rows if r.number > 0])
@@ -339,22 +339,26 @@ def _final_stats(doc: R.ConvertedDocument, ocr: OCR) -> None:
 
 
 def _convert_to_disk(src: Path, md_path: Path, report_path: Path, settings: Settings,
-                     full_hash: bool) -> tuple[dict[str, Any], "Fingerprint"]:
-    """Stream the Markdown into a temp file in the output folder, then publish Markdown, report and
-    resume metadata one by one with atomic renames. Any failure removes the temp file and leaves
-    previously published outputs untouched."""
-    fp = fingerprint(src, settings, full_hash=full_hash)
+                     fp: Fingerprint, facts: dict[str, Any], status: Any = None) -> dict[str, Any]:
+    """Build the Markdown in temporary files inside the output folder, then publish Markdown,
+    report and resume metadata one by one with atomic renames.
+
+    PDF: the body is streamed page by page into a temp file; the header (which is only known
+    after all pages) is then written into a SECOND temp file, the body is copied into it in
+    chunks, and that file replaces the final Markdown. Nothing is loaded into memory as a whole
+    and the header can never overwrite body text. Any failure removes the temp files and leaves
+    previously published outputs untouched.
+    """
     md_path.parent.mkdir(parents=True, exist_ok=True)
     ocr = OCR(settings)
+    if status is not None:
+        ocr._status = status          # the run-wide Tesseract probe; not repeated per file or page
     ext = src.suffix.lower()
-    fd, tmp_name = tempfile.mkstemp(prefix=".tmp_", suffix=".md.part", dir=str(md_path.parent))
+    fd, body_tmp = tempfile.mkstemp(prefix=".tmp_", suffix=".body.part", dir=str(md_path.parent))
+    os.close(fd)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+        with open(body_tmp, "w", encoding="utf-8", newline="\n") as fh:
             if ext == ".pdf":
-                # The header needs per-page results, which only exist after the body is written;
-                # reserve the same number of characters for it at the top of the temp file.
-                placeholder_pos = fh.tell()
-                fh.write(" " * HEADER_RESERVE + "\n")
                 conv = None
                 try:
                     conv = PdfConverter(str(src), settings, ocr, fh)
@@ -363,25 +367,17 @@ def _convert_to_disk(src: Path, md_path: Path, report_path: Path, settings: Sett
                     conv.run()
                     doc = conv.result
                     doc.notes = list(conv.notes)
+                    doc.source_name, doc.source_ext, doc.size_bytes = src.name, ext, fp.size
+                    _final_stats(doc, ocr)
+                    _finalize(doc, ext)
                 except Exception as exc:  # noqa: BLE001 - broken or encrypted PDF: report, do not raise
                     doc = R.ConvertedDocument(source_name=src.name, source_ext=ext, size_bytes=fp.size,
                                               method="error", status=R.ERROR,
                                               error="PDF could not be opened: %s: %s" % (type(exc).__name__, exc))
-                    fh.seek(placeholder_pos)
-                    fh.write(markdown_header(doc)[:HEADER_RESERVE].ljust(HEADER_RESERVE) + "\n")
-                    fh.write("_[Not converted: %s]_\n" % doc.error)
-                    fh.seek(0, os.SEEK_END)
+                    fh.seek(0)
+                    fh.truncate()
+                    fh.write("\n_[Not converted: %s]_\n" % doc.error)
                     _final_stats(doc, ocr)
-                else:
-                    doc.source_name, doc.source_ext, doc.size_bytes = src.name, ext, fp.size
-                    _final_stats(doc, ocr)
-                    _finalize(doc, ext)
-                    header = markdown_header(doc) + "\n"
-                    if len(header) > HEADER_RESERVE:
-                        raise RuntimeError("Markdown header is too long (%d > %d characters)" % (len(header), HEADER_RESERVE))
-                    fh.seek(placeholder_pos)
-                    fh.write(header + " " * (HEADER_RESERVE - len(header)))
-                    fh.seek(0, os.SEEK_END)
                 finally:
                     if conv is not None:
                         conv.close()
@@ -394,41 +390,40 @@ def _convert_to_disk(src: Path, md_path: Path, report_path: Path, settings: Sett
                     conv.close()
                 doc.source_name, doc.source_ext, doc.size_bytes = src.name, ext, fp.size
                 doc.notes = conv.notes
+                doc.blocks = inner_blocks = doc.blocks
                 bits = ["python-docx (paragraphs, tables)"]
                 if conv.table_count:
                     bits.append("%d table(s)" % conv.table_count)
                 if conv.image_count:
                     bits.append("OCR of %d embedded image(s)" % conv.image_count)
                 doc.method = "; ".join(bits)
-                doc.body = sink.getvalue()
                 _final_stats(doc, ocr)
                 _finalize(doc, ext)
-                fh.write(markdown_header(doc))
-                fh.write(doc.body)
+                fh.write(sink.getvalue())
             else:
                 sink = Collector()
                 doc = _run_memory(src, settings, ocr, sink)
-                doc.body = sink.getvalue()
                 doc.source_name, doc.source_ext, doc.size_bytes = src.name, ext, fp.size
                 _final_stats(doc, ocr)
                 _finalize(doc, ext)
-                fh.write(markdown_header(doc))
-                if doc.status == R.ERROR and not doc.body.strip():
-                    fh.write("_[Not converted: %s]_\n" % (doc.error or doc.method))
+                body = sink.getvalue()
+                if doc.status == R.ERROR and not body.strip():
+                    fh.write("\n_[Not converted: %s]_\n" % (doc.error or doc.method))
                 else:
-                    fh.write(doc.body)
+                    fh.write(body)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp_name, md_path)
-    except BaseException:
+        # Header + body into a new temp file, then one atomic replace of the final Markdown.
+        atomic_write_text(md_path, chunks=_header_then_body(markdown_header(doc) + "\n", body_tmp))
+    finally:
         try:
-            os.remove(tmp_name)
+            os.remove(body_tmp)
         except OSError:
             pass
-        raise
     rep = doc.report()
     rep["output"] = md_path.name
     rep["fingerprint"] = fp.source
+    rep.pop("environment", None)
     atomic_write_json(report_path, rep)
     meta = {
         "schema": SCHEMA_VERSION,
@@ -437,12 +432,43 @@ def _convert_to_disk(src: Path, md_path: Path, report_path: Path, settings: Sett
         "output": md_path.name,
         "settings_key": settings_key(settings),
         "settings": settings.fingerprint(),
+        "environment": facts,
         "hash": fp.source.split(":", 1)[0],
         "quick_hash": fp.source.startswith("quick:"),
         "report": rep,
     }
     atomic_write_json(md_path.with_suffix(".meta.json"), meta)
-    return rep, fp
+    return rep
+
+
+def _header_then_body(header: str, body_path: str, chunk_size: int = 1 << 20) -> Iterable[str]:
+    """Header first, then the body file in chunks; the body file is read, never fully loaded."""
+    yield header
+    with open(body_path, encoding="utf-8") as fh:
+        while True:
+            part = fh.read(chunk_size)
+            if not part:
+                break
+            yield part
+
+
+def _ocr_check(settings: Settings) -> Any:
+    from .ocr import check
+    return check(settings)
+
+
+def facts_from_status(status: Any, settings: Settings) -> dict[str, Any]:
+    """Facts outside the settings that decide what a result means: whether the requested OCR
+    language models are installed and whether pdftotext is used. A pure function of one probe."""
+    ok = False
+    if status is not None and status.available:
+        missing = [w.strip() for w in settings.ocr_languages.split("+") if w.strip() and w.strip() not in status.languages]
+        ok = not missing
+    return {
+        "ocr_available": ok,
+        "ocr_languages": settings.ocr_languages if ok else None,
+        "pdftotext": bool(find_pdftotext(settings)),
+    }
 
 
 def _has_body_text(doc: R.ConvertedDocument) -> bool:
@@ -495,6 +521,8 @@ def convert_path(path: str | os.PathLike[str], out: str | os.PathLike[str] | Non
     files = [f for f in files if f.suffix.lower() in SUPPORTED_EXTENSIONS]
     totals["files"] = len(files)
     totals["unsupported"] = len(unsupported)
+    ocr_status = _ocr_check(settings)          # Tesseract probe: ONE call per run, before the first file
+    facts = facts_from_status(ocr_status, settings)
     for f in unsupported:
         rel = f.relative_to(base)
         md_path, _report_path, _meta_path = _rel_target(out_dir, rel.parent, rel.name, used)
@@ -512,12 +540,15 @@ def convert_path(path: str | os.PathLike[str], out: str | os.PathLike[str] | Non
     for f in files:
         rel = f.relative_to(base)
         md_path, report_path, meta_path = _rel_target(out_dir, rel.parent, rel.name, used)
+        t0 = time.perf_counter()
+        st = f.stat()
+        fp = fingerprint(f, settings, full_hash=full_hash, stat_result=st)   # hashed once per file
         if resume:
             try:
-                fp = fingerprint(f, settings, full_hash=full_hash)
-                ex = check_existing(meta_path, md_path, fp, settings, full_hash=full_hash)
+                ex = check_existing(meta_path, md_path, fp, settings, full_hash=full_hash, report_path=report_path,
+                                    environment=facts)
             except OSError as exc:
-                ex = Existing(False, "cannot fingerprint: %s" % exc)
+                ex = Existing(False, "cannot fingerprint or read previous output: %s" % exc)
             if ex.up_to_date:
                 rep = dict(ex.report or {})
                 rep["output"] = md_path.name
@@ -527,9 +558,8 @@ def convert_path(path: str | os.PathLike[str], out: str | os.PathLike[str] | Non
                 if on_result:
                     on_result(o)
                 continue
-        t0 = time.perf_counter()
         try:
-            rep, _fp = _convert_to_disk(f, md_path, report_path, settings, full_hash)
+            rep = _convert_to_disk(f, md_path, report_path, settings, fp, facts, ocr_status)
             kind = "converted"
             totals["converted"] += 1
             if rep.get("status") == R.ERROR:

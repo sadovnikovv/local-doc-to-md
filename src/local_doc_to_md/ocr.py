@@ -3,7 +3,6 @@ when it is absent. Every call is counted so reports can state how much OCR was a
 
 from __future__ import annotations
 
-import glob
 import os
 import re
 import shutil
@@ -35,6 +34,8 @@ class OCRStatus:
     languages: list[str]
     tessdata_dir: str | None
     error: str
+    # why OCR is unavailable: "not-found" | "exec-error" | "langs-unknown" | "missing-langs" | ""
+    reason: str = ""
 
 
 def find_tesseract(settings: Settings) -> str | None:
@@ -62,43 +63,68 @@ def _env(settings: Settings, tessdata_dir: str | None = None) -> dict[str, str]:
     return env
 
 
+def _first_line(text: str | None, limit: int = 200) -> str:
+    for line in (text or "").strip().splitlines():
+        line = line.strip()
+        if line:
+            return line[:limit]
+    return ""
+
+
 def _parse_langs(output: str) -> list[str]:
+    """Language codes from `tesseract --list-langs` stdout: one code per line, after the header line.
+    Anything else (warnings, error text) is not a language."""
     langs = []
     for line in output.splitlines():
         s = line.strip()
         if not s or s.lower().startswith("list of available"):
             continue
-        langs.append(s)
+        if re.fullmatch(r"[A-Za-z0-9_]+(?:_[A-Za-z0-9_]+)*", s) and any(c.isalpha() for c in s):
+            langs.append(s)
     return langs
 
 
 def _run_langs(exe: str, settings: Settings) -> tuple[list[str], str]:
+    """Returns (languages, error). Only a zero exit code with a parseable stdout list counts."""
     try:
         proc = subprocess.run([exe, "--list-langs"], capture_output=True, text=True, timeout=30,
                               env=_env(settings), errors="replace")
     except (OSError, subprocess.SubprocessError) as exc:  # pragma: no cover - depends on environment
-        return [], str(exc)
-    out = (proc.stdout or "") + "\n" + (proc.stderr or "")
-    return _parse_langs(out), proc.stderr.strip()[-300:]
+        return [], "tesseract --list-langs failed: %s" % exc
+    if proc.returncode != 0:
+        detail = _first_line(proc.stderr) or _first_line(proc.stdout)
+        return [], "tesseract --list-langs exited with code %d%s" % (proc.returncode, (": " + detail) if detail else "")
+    langs = _parse_langs(proc.stdout or "")
+    if not langs:
+        return [], "tesseract --list-langs printed no language list"
+    return langs, ""
 
 
 def check(settings: Settings) -> OCRStatus:
     exe = find_tesseract(settings)
     if not exe:
-        return OCRStatus(False, None, "", [], settings.tessdata_dir, "tesseract executable not found")
+        return OCRStatus(False, None, "", [], settings.tessdata_dir, "tesseract executable not found", "not-found")
     try:
-        ver = subprocess.run([exe, "--version"], capture_output=True, text=True, timeout=30,
-                             errors="replace").stdout.strip().splitlines()
+        proc = subprocess.run([exe, "--version"], capture_output=True, text=True, timeout=30, errors="replace")
     except (OSError, subprocess.SubprocessError) as exc:
-        return OCRStatus(False, exe, "", [], settings.tessdata_dir, str(exc))
-    langs, err = _run_langs(exe, settings)
+        return OCRStatus(False, exe, "", [], settings.tessdata_dir, "tesseract --version failed: %s" % exc, "exec-error")
+    if proc.returncode != 0:
+        detail = _first_line(proc.stderr) or _first_line(proc.stdout)
+        return OCRStatus(False, exe, "", [], settings.tessdata_dir,
+                         "tesseract --version exited with code %d%s" % (proc.returncode, (": " + detail) if detail else ""),
+                         "exec-error")
+    ver = (proc.stdout or "").strip().splitlines()
     version = ver[0] if ver else ""
+    langs, err = _run_langs(exe, settings)
+    if err or not langs:
+        return OCRStatus(False, exe, version, [], settings.tessdata_dir, err or "no language models found", "langs-unknown")
     wanted = [s.strip() for s in settings.ocr_languages.split("+") if s.strip()]
     missing = [w for w in wanted if w not in langs]
-    if langs and missing:
+    if missing:
         return OCRStatus(False, exe, version, langs, settings.tessdata_dir,
-                         "language model(s) not found: %s (run `tesseract --list-langs`)" % ", ".join(missing))
-    return OCRStatus(True, exe, version, langs, settings.tessdata_dir, "")
+                         "language model(s) not found: %s (run `tesseract --list-langs`)" % ", ".join(missing),
+                         "missing-langs")
+    return OCRStatus(True, exe, version, langs, settings.tessdata_dir, "", "")
 
 
 class OCR:
@@ -108,7 +134,16 @@ class OCR:
         self.settings = settings
         self.calls = 0
         self.errors: list[str] = []
+        self.timeout = 600.0
         self._status: OCRStatus | None = None
+        self._lang_cache: dict[str, tuple[bool, str]] = {}
+        self._work_dirs: list[str] = []
+
+    def cleanup(self) -> None:
+        """Remove temporary output folders of earlier recognise() calls (also after a failure).
+        Called by the converters in a finally block; safe to call repeatedly."""
+        while self._work_dirs:
+            shutil.rmtree(self._work_dirs.pop(), ignore_errors=True)
 
     @property
     def status(self) -> OCRStatus:
@@ -120,11 +155,27 @@ class OCR:
     def available(self) -> bool:
         return self.status.available
 
-    def recognize(self, image_path: str | Path, lang: str | None = None, psm: int = 3) -> str:
-        """Run Tesseract on an image file and return raw text.
+    def language_available(self, lang: str | None = None) -> tuple[bool, str]:
+        """Pure check against the once-per-run language list: does not start Tesseract again."""
+        st = self.status
+        languages = self.settings.ocr_languages if lang is None else lang
+        if languages in self._lang_cache:
+            return self._lang_cache[languages]
+        if not st.available:
+            result = (False, st.error)
+        else:
+            missing = [w.strip() for w in languages.split("+") if w.strip() and w.strip() not in st.languages]
+            result = (False, "language model(s) not installed: %s" % ", ".join(missing)) if missing else (True, "")
+        self._lang_cache[languages] = result
+        return result
 
-        Raises OCRUnavailable when Tesseract (or a language model) is missing and
-        subprocess errors are collected in `errors` (returning "").
+    def recognize(self, image_path: str | Path, lang: str | None = None, psm: int = 3) -> str:
+        """Run Tesseract on an image file and return text.
+
+        Raises OCRUnavailable when Tesseract is missing, a language model is not installed, the
+        process fails, times out or produces no output file. An empty string means Tesseract
+        succeeded and found no text. The output base path is unique per call and is removed
+        afterwards in every case, including errors and timeouts.
         """
         from . import pdf as _pdf  # late import: test hook lives with the PDF logic
 
@@ -137,34 +188,33 @@ class OCR:
         exe = st.executable
         assert exe is not None
         languages = self.settings.ocr_languages if lang is None else lang
-        # Make sure every requested language exists for this Tesseract install.
-        missing = [w.strip() for w in languages.split("+") if w.strip() and w.strip() not in st.languages]
-        if st.languages and missing:
-            raise OCRUnavailable("language model(s) not installed: %s" % ", ".join(missing))
-        out_base = os.path.join(tempfile.gettempdir(), "ldm_ocr_%d_%d" % (os.getpid(), self.calls))
+        ok, why = self.language_available(languages)
+        if not ok:
+            raise OCRUnavailable(why)
         self.calls += 1
+        work_dir = tempfile.mkdtemp(prefix="ldm_ocr_")
+        self._work_dirs.append(work_dir)
+        out_base = os.path.join(work_dir, "out")
         try:
-            proc = subprocess.run(
-                [exe, str(image_path), out_base, "-l", languages, "--oem", "1", "--psm", str(psm)],
-                capture_output=True, text=True, timeout=600, env=_env(self.settings), errors="replace")
-        except (OSError, subprocess.SubprocessError) as exc:
-            self.errors.append(str(exc))
-            return ""
-        out_file = out_base + ".txt"
-        try:
-            if os.path.exists(out_file):
-                with open(out_file, encoding="utf-8", errors="replace") as fh:
-                    text = fh.read()
-            else:
-                self.errors.append((proc.stderr or "").strip()[-300:] or "tesseract produced no output")
-                text = ""
+            try:
+                proc = subprocess.run(
+                    [exe, str(image_path), out_base, "-l", languages, "--oem", "1", "--psm", str(psm)],
+                    capture_output=True, text=True, timeout=self.timeout, env=_env(self.settings), errors="replace")
+            except subprocess.TimeoutExpired as exc:
+                raise OCRUnavailable("tesseract timed out after %.0f s" % self.timeout) from exc
+            except OSError as exc:
+                raise OCRUnavailable("tesseract could not be started: %s" % exc) from exc
+            out_file = out_base + ".txt"
+            if proc.returncode != 0:
+                detail = _first_line(proc.stderr) or _first_line(proc.stdout)
+                raise OCRUnavailable("tesseract exited with code %d%s" % (
+                    proc.returncode, (": " + detail) if detail else ""))
+            if not os.path.exists(out_file):
+                raise OCRUnavailable("tesseract finished without an output file")
+            with open(out_file, encoding="utf-8", errors="replace") as fh:
+                return fh.read()
         finally:
-            for leftover in glob.glob(out_base + ".*"):
-                try:
-                    os.remove(leftover)
-                except OSError:
-                    pass
-        return text
+            self.cleanup()
 
 
 def clean_ocr(text: str, keep_page_numbers: bool = True) -> str:

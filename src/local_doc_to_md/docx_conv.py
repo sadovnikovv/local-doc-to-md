@@ -31,9 +31,7 @@ def _table_md(table) -> str:
         return ""
     width = max(len(r) for r in rows)
     rows = [r + [""] * (width - len(r)) for r in rows]
-    # Drop duplicate leading rows (merged cells repeat their text).
-    if len(rows) > 1 and rows[0] == rows[1]:
-        rows.pop(0)
+    # Rows are never removed, even when their text coincides: two identical rows may be real data.
     lines = ["| " + " | ".join(_escape_cell(c) for c in rows[0]) + " |",
              "|" + "|".join([" --- "] * width) + "|"]
     for r in rows[1:]:
@@ -104,24 +102,45 @@ class DocxConverter:
                 for i, name in enumerate(media, 1):
                     ext = os.path.splitext(name)[1].lower()
                     if ext not in OCR_IMAGE_EXT:
+                        self.result.blocks.append(R.Block(R.IMAGE_FAILED, "Image %d (%s)" % (i, os.path.basename(name)), None,
+                                                          detail="format %s is not an image format Tesseract reads" % (ext or "?")))
                         self.notes.append("embedded %s file %s is not an image format Tesseract reads" % (ext or "?", os.path.basename(name)))
                         continue
                     self.image_count += 1
+                    title = "Image %d (%s)" % (i, os.path.basename(name))
                     if not self.ocr.available:
-                        self.out.write("\n_[Embedded image %d (%s): OCR is unavailable]_\n" % (i, os.path.basename(name)))
+                        self.result.blocks.append(R.Block(R.IMAGE_NO_OCR, title, None, detail="OCR is unavailable: %s" % self.ocr.status.error))
+                        self.out.write("\n_[Embedded image %d (%s): OCR is unavailable - image NOT recognised for manual checking]_\n"
+                                       % (i, os.path.basename(name)))
                         continue
                     img_path = os.path.join(self.tmp_dir, "media_%02d%s" % (i, ext))
-                    with open(img_path, "wb") as fh:
-                        fh.write(z.read(name))
                     try:
-                        text = clean_ocr(self.ocr.recognize(img_path), self.settings.keep_page_numbers).strip()
-                    except (OCRUnavailable, OSError) as exc:
-                        self.notes.append("image %s: %s" % (os.path.basename(name), exc))
+                        with open(img_path, "wb") as fh:
+                            fh.write(z.read(name))
+                        try:
+                            raw = self.ocr.recognize(img_path)
+                        finally:
+                            self.ocr.cleanup()
+                        text = clean_ocr(raw, self.settings.keep_page_numbers).strip()
+                    except (OCRUnavailable, OSError, zipfile.BadZipFile) as exc:
+                        self.result.blocks.append(R.Block(R.IMAGE_FAILED, title, None, detail=str(exc)))
+                        self.out.write("\n_[Embedded image %d (%s): could not be read (%s) - check the original]_\n"
+                                       % (i, os.path.basename(name), exc))
                         continue
                     if not text:
-                        self.out.write("\n_[Embedded image %d (%s): no text recognised]_\n" % (i, os.path.basename(name)))
+                        self.result.blocks.append(R.Block(R.IMAGE_EMPTY, title, None, detail="OCR returned no text"))
+                        self.out.write("\n_[Embedded image %d (%s): OCR returned no text - if the picture should contain text, check the original]_\n"
+                                       % (i, os.path.basename(name)))
                         continue
+                    letters = sum(c.isalpha() for c in text if not c.isspace())
+                    if len(text) < 15 or letters < self.settings.min_ocr_chars:
+                        self.result.blocks.append(R.Block(R.IMAGE_SHORT, title, None, text=text, detail="short OCR result"))
+                        self.out.write("\n_[Embedded image %d (%s) - short OCR result, dpi %d: kept, verify against the original.]_\n\n```text\n%s\n```\n"
+                                       % (i, os.path.basename(name), self.settings.dpi, text))
+                        continue
+                    self.result.blocks.append(R.Block(R.IMAGE_TEXT, title, None, text=text))
                     self.out.write("\n_[Embedded image %d (%s) - OCR, dpi %d. Verify against the original.]_\n\n%s\n"
                                    % (i, os.path.basename(name), self.settings.dpi, text))
         except zipfile.BadZipFile as exc:
             self.notes.append("embedded images could not be listed: %s" % exc)
+            self.result.blocks.append(R.Block(R.IMAGE_FAILED, "Embedded images", None, detail=str(exc)))

@@ -21,6 +21,7 @@ class Settings:
                     --lang / --ocr-lang or LOCAL_DOC_TO_MD_OCR_LANG).
     tesseract_cmd   path to the Tesseract executable; None = search PATH and usual install dirs.
     tessdata_dir    directory with *.traineddata; None = let Tesseract use its default location.
+                    Tesseract is called directly as a process; no Python OCR package is required.
     pdftotext_cmd   path to poppler's pdftotext; None = search PATH, "" = never use pdftotext.
     dpi             render resolution for OCR.
     min_page_chars  a page layer shorter than this is treated as unreadable (scan) and goes to OCR.
@@ -29,11 +30,14 @@ class Settings:
     ocr_embedded_images
                     also OCR large embedded images on pages whose layer was accepted. Images on pages that
                     were OCR-ed as a whole are skipped by default (they are part of that render).
-    max_rotation_attempts
-                    how many non-zero rotations are tried when the initial OCR text looks unusable.
-                    Rotations are tried only for OCR results that are empty, too short or implausible;
+    try_rotations   try rotated OCR (180, +-90) when the upright result is empty, too short or gibberish;
                     a readable upright result is never re-OCR-ed.
-    min_ocr_chars   results shorter than this are kept but flagged as "review".
+    max_rotation_attempts
+                    how many rotations are tried at most.
+    min_ocr_chars   page OCR results shorter than this are flagged (ocr-short); embedded-image results
+                    with fewer letters are kept and flagged too (image-short).
+    keep_page_numbers
+                    keep standalone page-number lines in OCR text.
     """
 
     ocr_languages: str = "eng"
@@ -55,9 +59,9 @@ class Settings:
     keep_working_files: bool = False
 
     def fingerprint(self) -> dict[str, Any]:
-        """Settings that influence the produced Markdown (paths to binaries do not)."""
+        """Settings that influence the produced Markdown (paths to binaries do not; keep_page_numbers does)."""
         d = asdict(self)
-        for key in ("tesseract_cmd", "tessdata_dir", "pdftotext_cmd", "keep_working_files", "keep_page_numbers"):
+        for key in ("tesseract_cmd", "tessdata_dir", "pdftotext_cmd", "keep_working_files"):
             d.pop(key, None)
         return d
 

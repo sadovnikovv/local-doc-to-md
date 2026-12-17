@@ -14,33 +14,58 @@ from .ocr import check as ocr_check
 from .pdf import find_pdftotext
 
 
+
+
+class _BoolFlagAction(argparse.Action):
+    def __init__(self, option_strings, dest, value, nargs=0, **kw):
+        super().__init__(option_strings=option_strings, dest=dest, nargs=0, default=None, **kw)
+        self.value = value
+
+    def __call__(self, parser, namespace, values, option_string=None):  # noqa: ANN001
+        setattr(namespace, self.dest, self.value)
+
+
+def _flag(p: argparse.ArgumentParser, option_strings, dest: str, value: bool, help: str) -> None:
+    p.add_argument(*option_strings, dest=dest, action=_BoolFlagAction, value=value, help=help)
+
+
+def _store(p: argparse.ArgumentParser, name: str, flag: str | None = None, **kw) -> None:
+    """Option that is None when not given on the command line (so env and defaults apply)."""
+    p.add_argument("--" + (flag or name.replace("_", "-")), dest=name, default=argparse.SUPPRESS, **kw)
+
+
 def _add_common(p: argparse.ArgumentParser) -> None:
-    p.add_argument("--lang", "--ocr-lang", dest="ocr_languages",
-                   help="Tesseract language(s), e.g. eng or rus+eng (env LOCAL_DOC_TO_MD_OCR_LANGUAGES)")
-    p.add_argument("--dpi", type=int, help="render dpi for OCR (default 300)")
-    p.add_argument("--tesseract", dest="tesseract_cmd", help="path to the tesseract executable")
-    p.add_argument("--tessdata", dest="tessdata_dir", help="folder with *.traineddata")
-    p.add_argument("--pdftotext", dest="pdftotext_cmd", help='path to pdftotext, or "" to disable it')
-    p.add_argument("--min-page-chars", type=int, help="layers shorter than this are sent to OCR (default 40)")
-    p.add_argument("--min-image-px", type=int, help="ignore embedded images smaller than this (default 150)")
-    p.add_argument("--no-embedded-images", dest="ocr_embedded_images", action="store_false",
-                   help="do not OCR embedded images on text-layer pages")
-    p.add_argument("--no-rotations", dest="try_rotations", action="store_false",
-                   help="never try rotated OCR when the first result is unusable")
-    p.add_argument("--drop-page-numbers", dest="keep_page_numbers", action="store_false",
-                   help="drop standalone page numbers from OCR text")
-    p.add_argument("--resume", action="store_true",
-                   help="skip files whose source fingerprint, settings and converter version are unchanged")
-    p.add_argument("--quick-hash", action="store_true",
-                   help="with --resume: fingerprint by size + first 4 MiB only (faster, less strict)")
-    p.add_argument("--recursive", dest="recursive", action="store_true", default=True)
-    p.add_argument("--no-recursive", dest="recursive", action="store_false",
-                   help="convert only the files directly inside the folder")
-    p.add_argument("--json", action="store_true", help="print the machine-readable report")
-    p.add_argument("-q", "--quiet", action="store_true", help="no per-file progress output")
+    _store(p, "ocr_languages", help="Tesseract language(s), e.g. eng or rus+eng (env LOCAL_DOC_TO_MD_OCR_LANGUAGES)")
+    p.add_argument("--lang", "--ocr-lang", dest="ocr_languages", default=argparse.SUPPRESS,
+                   help="alias of --ocr-languages")
+    _store(p, "dpi", type=int, help="render dpi for OCR (default 300; env LOCAL_DOC_TO_MD_DPI)")
+    _store(p, "tesseract_cmd", "tesseract", help="path to the tesseract executable (env LOCAL_DOC_TO_MD_TESSERACT_CMD)")
+    _store(p, "tessdata_dir", "tessdata", help="folder with *.traineddata (env LOCAL_DOC_TO_MD_TESSDATA_DIR)")
+    _store(p, "pdftotext_cmd", "pdftotext", help='path to pdftotext, or "" to disable it (env LOCAL_DOC_TO_MD_PDFTOTEXT_CMD)')
+    _store(p, "min_page_chars", type=int, help="layers shorter than this are sent to OCR (default 40)")
+    _store(p, "min_image_px", type=int, help="ignore embedded images smaller than this (default 150)")
+    _flag(p, ["--embedded-images"], "ocr_embedded_images", True,
+          "OCR embedded images on text-layer pages (default: on)")
+    _flag(p, ["--no-embedded-images"], "ocr_embedded_images", False,
+          "do not OCR embedded images on text-layer pages (env LOCAL_DOC_TO_MD_OCR_EMBEDDED_IMAGES=false)")
+    _flag(p, ["--rotations"], "try_rotations", True, "try rotated OCR when the upright result is unusable (default: on)")
+    _flag(p, ["--no-rotations"], "try_rotations", False,
+          "never try rotated OCR (env LOCAL_DOC_TO_MD_TRY_ROTATIONS=false)")
+    _flag(p, ["--keep-page-numbers"], "keep_page_numbers", True, "keep standalone page numbers in OCR text (default: on)")
+    _flag(p, ["--drop-page-numbers"], "keep_page_numbers", False,
+          "drop standalone page numbers from OCR text (env LOCAL_DOC_TO_MD_KEEP_PAGE_NUMBERS=false)")
+    _flag(p, ["--resume"], "resume", True,
+          "skip files whose source fingerprint, settings and converter version are unchanged")
+    _flag(p, ["--quick-hash"], "quick_hash", True,
+          "with --resume: fingerprint by size + first 4 MiB only (faster, less strict)")
+    _flag(p, ["--recursive"], "recursive", True, "convert sub-folders too (default: on)")
+    _flag(p, ["--no-recursive"], "recursive", False, "convert only the files directly inside the folder")
+    _flag(p, ["--json"], "json", True, "print the machine-readable report")
+    _flag(p, ["-q", "--quiet"], "quiet", True, "no per-file progress output")
 
 
 def build_settings(args: argparse.Namespace) -> Settings:
+    """Priority: explicit CLI flag -> environment variable -> built-in default."""
     base = Settings.from_env()
     overrides = {}
     for name in ("ocr_languages", "dpi", "tesseract_cmd", "tessdata_dir", "pdftotext_cmd",
@@ -77,9 +102,11 @@ def _doctor(settings: Settings, as_json: bool) -> int:
         "version": st.version,
         "available": st.available,
         "languages_installed": st.languages,
+        "languages_known": bool(st.languages),
         "requested_languages": settings.ocr_languages,
         "tessdata_dir": st.tessdata_dir or "(Tesseract default)",
         "error": st.error,
+        "reason": st.reason,
     }
     if not st.available:
         warnings.append("OCR unavailable: %s - scanned pages and images cannot be converted" % st.error)
@@ -102,13 +129,16 @@ def _doctor(settings: Settings, as_json: bool) -> int:
         print("Tesseract: %s" % (st.executable or "not found"))
         if st.executable:
             print("  version: %s" % (st.version or "unknown"))
-            print("  languages installed: %s" % (", ".join(st.languages) or "none"))
+            if st.languages:
+                print("  languages installed: %s" % ", ".join(st.languages))
+            else:
+                print("  languages installed: unknown (%s)" % (st.error or "not determined"))
             print("  languages requested: %s" % settings.ocr_languages)
             print("  tessdata: %s" % (st.tessdata_dir or "(Tesseract default)"))
         print("pdftotext: %s" % (pdft or "not found (optional - PyMuPDF text layer is used)"))
         print("Default OCR language: %s | dpi: %d | min page chars: %d" % (
             settings.ocr_languages, settings.dpi, settings.min_page_chars))
-        print("OCR: %s" % ("ready" if st.available else "NOT available - " + st.error))
+        print("OCR: %s" % ("ready" if st.available else "NOT ready - " + (st.error or "unknown problem")))
         print("Text documents (PDF with a text layer, DOCX, HTML, TXT): %s" % ("ready" if report["ok_for_text_documents"] else "missing requirements"))
         print("Images / scans: %s" % ("ready" if st.available else "will be skipped or reported as needing OCR"))
     return 0 if not blockers and not warnings else 1
@@ -153,9 +183,12 @@ def main(argv: list[str] | None = None) -> int:
 
     d = sub.add_parser("doctor", help="check Python packages, Tesseract, languages and pdftotext")
     d.add_argument("--json", action="store_true", help="machine-readable output")
-    d.add_argument("--lang", "--ocr-lang", dest="ocr_languages", help="language(s) to check, e.g. rus+eng")
-    d.add_argument("--tesseract", dest="tesseract_cmd", help="path to the tesseract executable")
-    d.add_argument("--tessdata", dest="tessdata_dir", help="folder with *.traineddata")
+    d.add_argument("--lang", "--ocr-lang", dest="ocr_languages", default=argparse.SUPPRESS,
+                   help="language(s) to check, e.g. rus+eng")
+    d.add_argument("--tesseract", dest="tesseract_cmd", default=argparse.SUPPRESS,
+                   help="path to the tesseract executable")
+    d.add_argument("--tessdata", dest="tessdata_dir", default=argparse.SUPPRESS,
+                   help="folder with *.traineddata")
 
     s = sub.add_parser("settings", help="show resolved settings (defaults + environment)")
     s.add_argument("--json", action="store_true")
@@ -166,7 +199,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     settings = build_settings(args)
     if args.command == "doctor":
-        return _doctor(settings, args.json)
+        return _doctor(settings, bool(args.json))
     if args.command == "settings":
         data = settings.fingerprint()
         if args.json:
@@ -180,14 +213,19 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "convert":
         # `convert` accepts a file or a folder; a plain `local-doc-to-md <path>` is not supported -
         # keep the subcommand explicit to avoid surprises.
-        progress_mode = True if args.quiet else ("stderr" if args.json else False)
+        quiet = bool(getattr(args, "quiet", None))
+        as_json = bool(getattr(args, "json", None))
+        recursive = getattr(args, "recursive", None)
+        recursive = True if recursive is None else recursive
+        progress_mode = True if quiet else ("stderr" if as_json else False)
 
         def progress(o) -> None:
             _print_outcome(o, progress_mode)
 
         try:
-            summary = convert_path(args.path, args.out, settings=settings, recursive=args.recursive,
-                                   resume=args.resume, full_hash=not args.quick_hash, on_result=progress)
+            summary = convert_path(args.path, args.out, settings=settings, recursive=recursive,
+                                   resume=bool(getattr(args, "resume", None)),
+                                   full_hash=not bool(getattr(args, "quick_hash", None)), on_result=progress)
         except FileNotFoundError as exc:
             print("error: %s" % exc, file=sys.stderr)
             return 2
@@ -195,12 +233,12 @@ def main(argv: list[str] | None = None) -> int:
             print("error: %s" % exc, file=sys.stderr)
             return 2
         t = summary.totals
-        if not args.quiet and not args.json:
+        if not quiet and not as_json:
             print("\nfiles=%d converted=%d up-to-date=%d errors=%d unsupported=%d | OCR calls=%d | %.2f s" % (
                 t["files"], t.get("converted", 0), t.get("up_to_date", 0), t.get("errors", 0),
                 t.get("unsupported", 0), t.get("ocr_calls", 0), t.get("seconds", 0.0)))
             print("report: %s" % summary.report_path)
-        if args.json:
+        if as_json:
             import json
 
             print(json.dumps({"totals": t, "documents": [o.report for o in summary.outcomes]}, ensure_ascii=False, indent=2))

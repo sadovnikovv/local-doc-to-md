@@ -10,4 +10,5 @@ build/
 htmlcov/
 *.md
 !README.md
-!docs/example.md
+!CHANGELOG.md
+!ROADMAP.md

@@ -54,6 +54,11 @@ def _has_layout(text: str) -> bool:
     return any(re.search(r"\S {2,}\S", line) for line in text.split("\n"))
 
 
+def _spacing_score(text: str) -> int:
+    """How many lines carry inner spacing (runs of 2+ spaces between words)."""
+    return sum(1 for line in text.split("\n") if re.search(r"\S {2,}\S", line))
+
+
 def _ranges(nums: list[int]) -> str:
     out: list[str] = []
     start = prev = None
@@ -119,15 +124,28 @@ def layout_text(pdf_path: str, n_pages: int, settings: Settings, tmp_dir: str) -
     if not os.path.exists(outp):
         return None, "pdftotext wrote no output"
     with open(outp, encoding="utf-8", errors="replace") as fh:
-        parts = fh.read().split("\f")
-    while len(parts) > 1 and not parts[-1].strip():  # trailing form feed after the last page
-        parts.pop()
+        raw = fh.read()
+    parts = _split_pages(raw)
     if len(parts) != n_pages:
         return None, "pdftotext returned %d page(s) for a %d-page file" % (len(parts), n_pages)
     pages = [_norm_layer_text(p) for p in parts]
     # A scanned page legitimately has no layer, so empty pdftotext pages are only a problem when
     # PyMuPDF does see text on the same page - checked later per page in PdfConverter._pick_layer.
     return pages, ""
+
+
+def _split_pages(raw: str) -> list[str]:
+    """Split pdftotext output on form feeds. pdftotext ends EVERY page with a form feed, so a
+    2-page file 'A\\fB\\f' is ['A', 'B'] and the single trailing empty piece is dropped. Form
+    feeds that belong to pages INSIDE the file ('A\\f\\fC\\f': page 2 is blank) are kept."""
+    if not raw:
+        return []
+    parts = raw.split("\f")
+    if raw.endswith("\f"):
+        parts.pop()            # the delimiter of the last page, not an extra page
+    elif parts and not parts[-1].strip():
+        parts[-1] = ""         # page separator without the final delimiter from the last page
+    return parts
 
 
 def _sample(text: str, limit: int = 4000) -> str:
@@ -254,11 +272,20 @@ def _rotated(src_png: str, angle: int, dst_png: str) -> None:
         im.rotate(angle, expand=True).save(dst_png)
 
 
+def _ocr_call(png: str, ocr: OCR, settings: Settings) -> str:
+    """One Tesseract call on `png`; the temporary output folder is always removed."""
+    try:
+        raw = ocr.recognize(png)
+    finally:
+        ocr.cleanup()
+    return clean_ocr(raw, settings.keep_page_numbers)
+
+
 def _recognize_with_rotation(png: str, ocr: OCR, settings: Settings, tmp_dir: str, tag: str) -> str:
     """OCR one rendered image. The upright result is always tried first. Rotations (180 first, then
     quarter turns) are tried ONLY when the upright result is unusable (too short, implausible or
     upside down) and rotations are enabled - a good upright result costs exactly one call."""
-    text = clean_ocr(ocr.recognize(png), settings.keep_page_numbers)
+    text = _ocr_call(png, ocr, settings)
     upright = best = text
     if not settings.try_rotations or usable(best, settings.min_ocr_chars):
         return best
@@ -267,7 +294,7 @@ def _recognize_with_rotation(png: str, ocr: OCR, settings: Settings, tmp_dir: st
         rot_png = os.path.join(tmp_dir, "%s_rot%+d.png" % (tag, angle))
         try:
             _rotated(png, angle, rot_png)
-            text = clean_ocr(ocr.recognize(rot_png), settings.keep_page_numbers)
+            text = _ocr_call(rot_png, ocr, settings)
         finally:
             remove_file(rot_png)
         score = rank_ocr(text)
@@ -287,46 +314,56 @@ class PdfConverter:
         self.settings = settings
         self.ocr = ocr
         self.out = out
-        self.doc = pymupdf.open(pdf_path)
-        self.n_pages = len(self.doc)
         self.tmp_dir = tempfile.mkdtemp(prefix="ldm_")
-        self.layout, self.layout_error = layout_text(pdf_path, self.n_pages, settings, self.tmp_dir)
+        try:
+            self.doc = pymupdf.open(pdf_path)
+            self.n_pages = len(self.doc)
+            self.layout, self.layout_error = layout_text(pdf_path, self.n_pages, settings, self.tmp_dir)
+        except BaseException:
+            # failed to open (broken/encrypted PDF): do not leave the temp folder behind
+            if not settings.keep_working_files:
+                shutil.rmtree(self.tmp_dir, ignore_errors=True)
+            raise
         self.notes: list[str] = [self.layout_error] if self.layout_error else []
         self.result = R.ConvertedDocument()
 
     def close(self) -> None:
         try:
-            self.doc.close()
+            if getattr(self, "doc", None) is not None:
+                self.doc.close()
         finally:
             if not self.settings.keep_working_files:
                 shutil.rmtree(self.tmp_dir, ignore_errors=True)
 
     # ------------------------------------------------------------------ layer choice
     def _pick_layer(self, pg: "pymupdf.Page", n: int) -> tuple[str, str]:
-        """Return (text, source); source is 'mupdf', 'pdftotext' or a rejection reason."""
+        """Return (text, source); source is 'mupdf', 'pdftotext', '...-short' or a rejection reason."""
         mu = _norm_layer_text(pg.get_text("text"))
         mu_ok, mu_reason = assess_layer(mu, self.settings)
         if self.layout is None:
-            # No pdftotext: the rejected layer is only kept for the report if it is non-empty.
+            # No pdftotext (or it failed): only PyMuPDF text is available.
             if mu_ok:
                 return mu, ("mupdf-short" if "short" in mu_reason else "mupdf")
             return mu, mu_reason
         lay = self.layout[n - 1]
         if not lay.strip():
             if mu_ok:
-                self.notes.append("pdftotext: page %d empty, PyMuPDF text used" % n)
-                return mu, "mupdf"
+                self.notes.append("pdftotext did not extract the text layer of page %d; PyMuPDF text used" % n)
+                return mu, ("mupdf-short" if "short" in mu_reason else "mupdf")
             return mu, (mu_reason if mu.strip() else "no text layer")
-        same_text = re.sub(r"\s+", "", lay) == re.sub(r"\s+", "", mu)
         lay_ok, lay_reason = assess_layer(lay, self.settings)
-        if lay_ok and _has_layout(lay) and not same_text:
-            return lay, "pdftotext"          # same words, but pdftotext keeps columns apart
+        same_words = re.sub(r"\s+", "", lay) == re.sub(r"\s+", "", mu)
+        if lay_ok and not same_words:
+            # Different words: pdftotext kept columns/tables apart -> use its layout.
+            return lay, ("pdftotext-short" if "short" in lay_reason else "pdftotext")
+        if lay_ok and same_words and _spacing_score(lay) > _spacing_score(mu):
+            # Same words, different whitespace: keep the layout variant when it has more useful spacing.
+            return lay, ("pdftotext-short" if "short" in lay_reason else "pdftotext")
         if mu_ok:
             return mu, ("mupdf-short" if "short" in mu_reason else "mupdf")
         if lay_ok:
             return lay, ("pdftotext-short" if "short" in lay_reason else "pdftotext")
-        return mu, (lay_reason if same_text else mu_reason)
-
+        return mu, (lay_reason if same_words else mu_reason)
 
     # ------------------------------------------------------------------ pages
     def _images(self, pg: "pymupdf.Page") -> list[tuple[int, int, int, list["pymupdf.Rect"]]]:
@@ -410,6 +447,27 @@ class PdfConverter:
         except Exception:  # pragma: no cover
             return False
 
+    def _visual_content(self, pg: "pymupdf.Page") -> str:
+        """Describe non-text drawings on the page: vector paths, and annotations other than links.
+        A page with drawings is not blank even when it has no text layer."""
+        kinds = set()
+        try:
+            for item in pg.get_drawings():
+                r = item.get("rect")
+                if r is not None and r.width * r.height >= 1.0:
+                    kinds.add("path")
+        except Exception:  # pragma: no cover
+            drawer = getattr(getattr(self.doc, "drawings", None), "extend", None)
+            if drawer is None:
+                kinds.add("drawings")
+        try:
+            for annot in pg.annots() or ():
+                if annot.type[0] not in (pymupdf.PDF_ANNOT_LINK, pymupdf.PDF_ANNOT_POPUP):
+                    kinds.add("annotation")
+        except Exception:  # pragma: no cover
+            pass
+        return "+".join(sorted(kinds))
+
     def run(self) -> R.ConvertedDocument:
         for n, pg in enumerate(self.doc, 1):
             if n > 1:
@@ -428,17 +486,23 @@ class PdfConverter:
             self.out.flush()
         return self.result
 
+    def _keep_rejected_layer(self, n: int, layer: str, source: str, why: str, kind: str = R.REVIEW) -> bool:
+        """The layer was rejected (too short / unreadable) and OCR could not replace it. The raw
+        layer is kept anyway, inside a block explicitly marked as unconfirmed. False if empty."""
+        text = layer.strip()
+        if not text:
+            return False
+        self.result.rows.append(R.PageRow(n, kind, len(text), source, "rejected text layer kept for manual checking; not OCR"))
+        self.out.write("_[Page %d: %s. The rejected text layer is shown below for MANUAL CHECKING ONLY - it was not "
+                       "accepted as extracted text (reason: %s).]_\n\n" % (n, why, source))
+        self.out.write("#### " + (R.UNCONFIRMED_TITLE % n) + "\n\n")
+        self.out.write("```text\n" + text + "\n```\n")
+        return True
+
     def _page(self, pg: "pymupdf.Page", n: int) -> None:
         s = self.settings
         layer, source = self._pick_layer(pg, n)
         images = self._images(pg)
-        short_but_clear = False
-        if source not in ("mupdf", "pdftotext", "mupdf-short", "pdftotext-short"):
-            if not layer.strip() and not images:
-                # Nothing at all on the page: no text layer, no images -> empty page.
-                self.result.rows.append(R.PageRow(n, R.EMPTY_PAGE, 0, "empty page", source))
-                self.out.write("_[Page %d: empty page - no text layer, no images]_\n" % n)
-                return
         if source in ("mupdf", "pdftotext", "mupdf-short", "pdftotext-short"):
             short_but_clear = source.endswith("-short")
             source = source[:-6] if short_but_clear else source
@@ -454,17 +518,22 @@ class PdfConverter:
             if s.ocr_embedded_images:
                 self._embedded(pg, n, images, already_covered=pg.rect, page_text=text)
             return
-            self.result.rows.append(R.PageRow(n, R.LAYER, len(text), "text layer (%s)" % source))
-            self.out.write(text + "\n")
-            if s.ocr_embedded_images:
-                self._embedded(pg, n, images, already_covered=pg.rect, page_text=text)
-            return
 
         # ---- the page needs OCR ---------------------------------------------------
+        rejected = layer.strip()
         if not self.ocr.available:
+            if self._keep_rejected_layer(n, rejected, source, "OCR is unavailable: %s" % self.ocr.status.error, R.SKIPPED):
+                return
             self.result.rows.append(R.PageRow(n, R.SKIPPED, 0, "needs OCR", self.ocr.status.error))
-            self.out.write("_[Page %d: %s. OCR is unavailable (%s) - run `local-doc-to-md doctor`]_"
+            self.out.write("_[Page %d: %s. OCR is unavailable (%s) - run `local-doc-to-md doctor`]_\n"
                            % (n, source, self.ocr.status.error))
+            return
+        ok_lang, why_lang = self.ocr.language_available()
+        if not ok_lang:
+            if self._keep_rejected_layer(n, rejected, source, "OCR is unavailable: %s" % why_lang, R.SKIPPED):
+                return
+            self.result.rows.append(R.PageRow(n, R.SKIPPED, 0, "needs OCR", why_lang))
+            self.out.write("_[Page %d: %s. OCR is unavailable (%s)]_\n" % (n, source, why_lang))
             return
         png = os.path.join(self.tmp_dir, "p%05d.png" % n)
         try:
@@ -472,27 +541,39 @@ class PdfConverter:
             pix.save(png)
             text = _recognize_with_rotation(png, self.ocr, s, self.tmp_dir, "p%05d" % n)
         except OCRUnavailable as exc:
+            if self._keep_rejected_layer(n, rejected, source, "OCR failed: %s" % exc, R.OCR_FAILED):
+                return
             self.result.rows.append(R.PageRow(n, R.OCR_FAILED, 0, "OCR", str(exc)))
-            self.out.write("_[Page %d: OCR failed (%s)]_" % (n, exc))
+            self.out.write("_[Page %d: OCR failed (%s)]_\n" % (n, exc))
             return
         except Exception as exc:  # noqa: BLE001 - one bad page must not stop the file
-            self.result.rows.append(R.PageRow(n, R.FAILED, 0, "error", str(exc)))
-            self.out.write("_[Page %d: the page could not be processed (%s)]_" % (n, exc))
+            self.result.rows.append(R.PageRow(n, R.FAILED, 0, "error", "%s: %s" % (type(exc).__name__, exc)))
+            self.out.write("_[Page %d: the page could not be processed (%s: %s)]_\n" % (n, type(exc).__name__, exc))
             return
         finally:
             remove_file(png)
         stripped = text.strip()
+        # What is on the page besides the (missing) text layer?
+        drawings = self._visual_content(pg)
         if not stripped:
-            if layer.strip():
-                # The layer was rejected (too short or unreadable) but is not empty: keep it for a human.
-                self.result.rows.append(R.PageRow(n, R.REVIEW, len(layer.strip()),
-                                                  "rejected layer kept; OCR returned no text", source))
-                self.out.write("_[Page %d: OCR returned no text. The rejected text layer is kept below for manual checking (%s).]_\n\n"
-                               % (n, source))
-                self.out.write(layer.strip() + "\n")
+            vector = not images and bool(drawings)
+            if rejected:
+                # The layer was rejected but is not empty: keep it, clearly marked for manual checking.
+                self._keep_rejected_layer(n, rejected, source, "OCR returned no text", R.REVIEW)
+            elif images or vector:
+                # No recognised text, but the page has pictures or vector drawings: not proven blank.
+                what = "%d image(s)" % len(images) if images else ""
+                if drawings:
+                    about = {"path": "path", "annotation": "annotation"}.get(drawings, drawings)
+                    what = (what + "; " if what else "") + "vector drawing(s) (%s)" % drawings
+                self.result.rows.append(R.PageRow(n, R.REVIEW, 0, "no OCR text", "page has %s but OCR returned no text" % what))
+                self.out.write("_[Page %d: OCR returned no text, but the page contains %s - it is NOT proven to be blank. "
+                               "Check the original.]_\n" % (n, what))
+                if images:
+                    self._embedded(pg, n, images, already_covered=None, page_text="")
             else:
-                self.result.rows.append(R.PageRow(n, R.EMPTY_PAGE, 0, "empty page", source))
-                self.out.write("_[Page %d: empty page - no text layer, OCR returned no text]_\n" % n)
+                self.result.rows.append(R.PageRow(n, R.EMPTY_PAGE, 0, source, "confirmation: no text layer, no images, no vector drawings, OCR found nothing"))
+                self.out.write("_[Page %d: empty page - no text layer, no images, no vector drawings; OCR found no text]_\n" % n)
             return
         if len(stripped) < s.min_ocr_chars:
             kind = R.OCR_SHORT
@@ -507,18 +588,30 @@ class PdfConverter:
         if images:
             # The pixels are already part of the page render; OCR-ing them again would duplicate text.
             self.result.rows[-1].detail += "; %d embedded image(s) covered by the page OCR" % len(images)
+            for k, (xref, w, h, placements) in enumerate(images, 1):
+                self.result.rows[-1].blocks.append(R.Block(R.IMAGE_COVERED, "Image %d" % k, n,
+                                                           detail="%dx%d px - part of the OCR-ed page render" % (w, h)))
 
     # ------------------------------------------------------------------ embedded images
     def _embedded(self, pg: "pymupdf.Page", n: int, images, already_covered, page_text: str = "") -> None:
         """OCR of separately placed images on a page whose layer was accepted. Each placement
         (rectangle) is rendered from the page, so rotated pages, flips and crops are handled by
-        the renderer; areas already covered by accepted layer text are left to the layer."""
+        the renderer; areas already covered by accepted layer text are left to the layer.
+        Short non-empty results are kept and flagged, empty or failed ones are recorded per image."""
         s = self.settings
         row = self.result.rows[-1]
         for k, (xref, w, h, placements) in enumerate(images, 1):
+            title = "Image %d" % k
             if not self.ocr.available:
-                row.blocks.append(R.Block("skipped-no-ocr", "Image %d" % k, n, detail="%dx%d px" % (w, h)))
-                self.out.write("\n_[Image %d on page %d (%dx%d px): OCR is unavailable]_\n" % (k, n, w, h))
+                row.blocks.append(R.Block(R.IMAGE_NO_OCR, title, n, detail="%dx%d px - OCR is unavailable: %s" % (w, h, self.ocr.status.error)))
+                self.out.write("\n_[Image %d on page %d (%dx%d px): OCR is unavailable (%s) - image NOT recognised for manual checking]_\n"
+                               % (k, n, w, h, self.ocr.status.error))
+                continue
+            ok_lang, why_lang = self.ocr.language_available()
+            if not ok_lang:
+                row.blocks.append(R.Block(R.IMAGE_NO_OCR, title, n, detail="%dx%d px - OCR is unavailable: %s" % (w, h, why_lang)))
+                self.out.write("\n_[Image %d on page %d (%dx%d px): OCR is unavailable (%s) - image NOT recognised for manual checking]_\n"
+                               % (k, n, w, h, why_lang))
                 continue
             text = ""
             where = "embedded image"
@@ -530,7 +623,7 @@ class PdfConverter:
                         rect = rect & already_covered
                         rect = rect & self._outside_text_area(pg, rect)
                     if rect.is_empty or rect.width * rect.height < 100 or rect.height < 6:
-                        row.blocks.append(R.Block("image-covered", "Image %d" % k, n, detail="%dx%d px" % (w, h)))
+                        row.blocks.append(R.Block(R.IMAGE_COVERED, title, n, detail="%dx%d px - covered by text layer" % (w, h)))
                         continue
                     png = os.path.join(self.tmp_dir, "i%05d_%d.png" % (n, k))
                     pix = pg.get_pixmap(dpi=s.dpi, colorspace=pymupdf.csGRAY, alpha=False, clip=rect)
@@ -548,19 +641,31 @@ class PdfConverter:
             except OCRUnavailable as exc:
                 if str(exc) not in self.notes:
                     self.notes.append(str(exc))
+                row.blocks.append(R.Block(R.IMAGE_FAILED, title, n, detail="%dx%d px - OCR failed: %s" % (w, h, exc)))
+                self.out.write("\n_[Image %d on page %d (%dx%d px): could not be read (%s) - check the original]_\n" % (k, n, w, h, exc))
                 continue
             except Exception as exc:  # noqa: BLE001
-                row.blocks.append(R.Block("image-failed", "Image %d" % k, n, detail=str(exc)))
-                self.out.write("\n_[Image %d on page %d: could not be read (%s)]_\n" % (k, n, exc))
+                row.blocks.append(R.Block(R.IMAGE_FAILED, title, n, detail="%dx%d px - %s" % (w, h, exc)))
+                self.out.write("\n_[Image %d on page %d (%dx%d px): could not be read (%s) - check the original]_\n" % (k, n, w, h, exc))
                 continue
             finally:
                 if png:
                     remove_file(png)
             stripped = text.strip()
-            if len(stripped) < 15:
-                row.blocks.append(R.Block("image-empty", "Image %d" % k, n, detail="%dx%d px" % (w, h)))
+            if not stripped:
+                row.blocks.append(R.Block(R.IMAGE_EMPTY, title, n, detail="%dx%d px - OCR returned no text" % (w, h)))
+                self.out.write("\n_[Image %d on page %d (%dx%d px): OCR returned no text - if the picture should contain text, check the original]_\n"
+                               % (k, n, w, h))
                 continue
-            row.blocks.append(R.Block("image-text", "Image %d" % k, n, text=stripped, detail="%dx%d px" % (w, h)))
+            letters = sum(c.isalpha() for c in stripped if not c.isspace())
+            if len(stripped) < 15 or letters < s.min_ocr_chars:
+                # Kept on purpose: a short amount, code or stamp is still content. Flagged for a check.
+                row.blocks.append(R.Block(R.IMAGE_SHORT, title, n, text=stripped, detail="%dx%d px - short OCR result" % (w, h)))
+                self.out.write("\n_[Image %d on page %d (%dx%d px) - short OCR result of the %s, dpi %d: kept, verify against the original.]_\n\n"
+                               % (k, n, w, h, where, s.dpi))
+                self.out.write("#### " + (R.UNCONFIRMED_TITLE % n) + "\n\n```text\n" + stripped + "\n```\n")
+                continue
+            row.blocks.append(R.Block(R.IMAGE_TEXT, title, n, text=stripped, detail="%dx%d px" % (w, h)))
             self.out.write("\n_[Image %d on page %d (%dx%d px) - OCR of the %s, dpi %d. Verify against the original.]_\n\n"
                            % (k, n, w, h, where, s.dpi))
             self.out.write(stripped + "\n")

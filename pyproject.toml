@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "local-doc-to-md"
-version = "0.1.0"
+version = "0.1.1"
 description = "Convert PDF, DOCX, HTML, TXT and images to Markdown locally, with Tesseract OCR only where needed"
 readme = "README.md"
 license = {text = "AGPL-3.0-or-later"}
@@ -17,7 +17,6 @@ classifiers = [
 dependencies = [
     "PyMuPDF>=1.24",
     "Pillow>=9",
-    "pytesseract>=0.3.10",
     "python-docx>=1.0",
 ]
 
