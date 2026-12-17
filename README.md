@@ -1,59 +1,66 @@
 # local-doc-to-md
 
-Convert PDF, DOCX, HTML, TXT and image files to Markdown **locally**. Text is taken straight
-from PDF layers and office formats; **Tesseract OCR runs only where it is needed** - scanned
-pages, unreadable text layers and large embedded images. Every output states where the text came
-from, and every page that deserves a human look is listed separately.
+Локальный конвертер документов в Markdown. PDF, DOCX, HTML, TXT и изображения превращаются
+в `.md` на вашем компьютере, без сети и без облачных сервисов.
 
-No LLM, no cloud API, no network requests: documents never leave the machine.
+Текст берётся напрямую из текстового слоя PDF и из офисных форматов. **OCR (Tesseract)
+запускается только там, где без него нельзя** — на сканах, на страницах с нечитаемым текстовым
+слоем и на крупных вставленных картинках. В каждом результате указано, откуда взят текст, а все
+страницы и картинки, которые стоит проверить глазами, перечислены отдельно.
 
-> Version 0.1.1. License: **AGPL-3.0-or-later** (see [LICENSE](LICENSE)). Changes are listed in
-> [CHANGELOG.md](CHANGELOG.md) and [ROADMAP.md](ROADMAP.md).
+Актуальная версия — **0.1.1**. Список изменений — в [CHANGELOG.md](CHANGELOG.md), планы — в
+[ROADMAP.md](ROADMAP.md). Лицензия — **AGPL-3.0-or-later**, текст в [LICENSE](LICENSE).
 
-## What it does
+## Что делает программа
 
-| Input | Default path | OCR used when |
+| Вход | Как извлекается текст | Когда нужен OCR |
 |---|---|---|
-| PDF | text layer via PyMuPDF; `pdftotext -layout` when available and it keeps better layout | the page layer is missing, unreadable, or shorter than `--min-page-chars` (40) and not clearly readable text; large images on accepted text pages are OCR-ed separately |
-| DOCX | python-docx (paragraphs, headings, lists, tables -> Markdown tables) | images stored in the file |
-| HTML | Python standard-library parser; scripts/head ignored; `<table>` becomes a Markdown table | never |
-| TXT | read as UTF-8 (with BOM) or CP1251 | never |
-| PNG/JPG/TIFF/BMP/WEBP | OCR | always |
+| PDF | текстовый слой через PyMuPDF; `pdftotext -layout`, если он установлен и даёт лучшую раскладку | слов текстового слоя нет, слой нечитаемый или короче `min_page_chars` (40) и при этом не похож на обычные слова; крупные картинки на страницах с принятым слоем распознаются отдельно |
+| DOCX | python-docx: абзацы, заголовки, списки, таблицы → Markdown-таблицы | картинки, встроенные в файл |
+| HTML | стандартный парсер Python (`html.parser`); `<script>` и `<head>` пропускаются; `<table>` превращается в Markdown-таблицу | никогда |
+| TXT | чтение как UTF-8 (с BOM) или windows-1251 | никогда |
+| PNG, JPG, TIFF, BMP, WEBP | OCR | всегда |
+| `.doc`, `.rtf`, `.xlsx`, `.odt`, `.eml` | не поддерживаются: попадают в отчёт со статусом `error` | — |
 
-Rules that matter for text integrity:
+### Правила целостности текста (версия 0.1.1)
 
-- Embedded images on a page that was OCR-ed as a whole are **not** OCR-ed a second time (the
-  rendered page already contains them). When they are listed as separate pictures, they are part
-  of the OCR-ed page.
-- Rotations (180 degrees, then a quarter turn either way) are tried only when the upright OCR
-  result is unusable - empty, too short or word-shape gibberish - and only if rotations are on.
-- A short OCR result is never thrown away. Page results shorter than `min_ocr_chars` are flagged
-  `ocr-short`; embedded-image results with fewer than 15 characters or fewer letters than
-  `min_ocr_chars` are kept and flagged `image-short` (a stamp amount or a code is content).
-- A text layer that was **rejected** (too short or unreadable) is still kept in the Markdown when
-  OCR is unavailable, fails, or returns nothing: it is placed after an explicit warning and the
-  heading "Unconfirmed text layer, page N - manual check required" in a fenced block. It is never
-  presented as reliably extracted text.
-- Tables are never edited: identical DOCX rows stay, empty HTML cells stay in place, a cell with
-  paragraphs or `<br>` stays on its own row (line breaks become spaces).
-- A PDF page is called **empty** (`empty`, status `review`) only when it has no text layer, no
-  images, no vector drawings and OCR found nothing. A page with vector drawings and no OCR text is
-  `review`, not `empty`. OCR failure (`ocr-failed`/`failed`) and "no text found" are different
-  results.
+- **Без двойного OCR.** Картинки на странице, распознанной целиком, повторно не распознаются:
+  они уже входят в отрендеренную страницу. Если они перечислены как отдельные изображения, они
+  тоже считаются частью распознанной страницы (`covered`).
+- **Поворот — только при необходимости.** Поворот (сначала 180°, затем ±90°) пробуется, лишь
+  когда текст в обычном положении пустой, слишком короткий или не похож на слова. Читаемый
+  результат никогда не распознаётся заново.
+- **Короткий OCR не выбрасывается.** Результат по странице короче `min_ocr_chars` получает
+  пометку `ocr-short`. Текст картинки короче 15 символов или с числом букв меньше
+  `min_ocr_chars` сохраняется с пометкой `image-short` — сумма или код на штампе тоже текст.
+- **Отклонённый текстовый слой сохраняется.** Если слой отбракован (слишком короткий или
+  нечитаемый), а OCR недоступен, упал с ошибкой или ничего не нашёл, исходный слой всё равно
+  попадает в Markdown: после явного предупреждения, под заголовком
+  «Unconfirmed text layer, page N - manual check required» в блоке кода. Как достоверный текст он
+  не подаётся.
+- **Таблицы не редактируются.** Одинаковые строки DOCX сохраняются. Пустые ячейки HTML остаются
+  на своих местах. Ячейка с абзацами или `<br>` остаётся в своей строке (переносы внутри ячейки
+  становятся пробелами). Вложенная HTML-таблица уплощается в ячейку.
+- **Пустая страница — только подтверждённая.** Страница PDF считается пустой (`empty`, статус
+  `review`), только если на ней нет текстового слоя, картинок, векторных рисунков, а OCR ничего
+  не нашёл. Страница с векторными рисунками и без текста получает статус `review`, а не `empty`.
+  Сбой OCR (`ocr-failed`/`failed`) и «текст не найден» — разные результаты.
 
-## Installing
+## Установка
 
-Python 3.10+ (tested with 3.12 on Windows 11; other platforms were not tested).
+Нужен Python 3.10 или новее (проверено на Windows 11 с Python 3.12; на Linux и macOS не
+проверялось).
 
 ```bash
 pip install "git+https://github.com/sadovnikovv/local-doc-to-md.git"
-# with the test dependencies:
+# с зависимостями для тестов:
 pip install "local-doc-to-md[dev] @ git+https://github.com/sadovnikovv/local-doc-to-md.git"
 ```
 
-(`pip install "git+URL[dev]"` does not work: pip passes `[dev]` to git; use the PEP 508 form above.)
+`pip install "git+URL[dev]"` не работает: pip передаёт `[dev]` в git. Используйте форму PEP 508,
+как выше.
 
-For development from a clone:
+Для разработки из клона:
 
 ```bash
 git clone https://github.com/sadovnikovv/local-doc-to-md.git
@@ -62,50 +69,53 @@ pip install -e .[dev]
 pytest
 ```
 
-### External dependencies
+### Внешние зависимости
 
-| Dependency | Required | Purpose | License |
+| Зависимость | Когда нужна | Зачем | Лицензия |
 |---|---|---|---|
-| Python package `PyMuPDF` (`pymupdf`) | yes, for PDF | page tree, text layer, rendering, image extraction | **AGPL-3.0** or Artifex commercial licence |
-| Python package `Pillow` | yes | opening/rotating rendered images; image files | MIT-CMU |
-| Python package `python-docx` (pulls `lxml`, `typing_extensions`) | for DOCX | paragraphs, headings, tables | MIT (`lxml`: BSD-3-Clause) |
-| `tesseract` binary (5.x) and language data (`eng`, optionally `rus`, ...) | for OCR only | OCR engine, called directly as a process | Apache-2.0 |
-| `pdftotext` (poppler) | optional | layout of digital PDFs | GPL-2.0+ (poppler); separate program, not linked |
-| Legacy `.doc` | - | unsupported; save as `.docx` | |
+| пакет Python `PyMuPDF` (`pymupdf`) | для PDF, обязателен | страницы, текстовый слой, рендер, извлечение картинок | **AGPL-3.0** или коммерческая лицензия Artifex |
+| пакет Python `Pillow` | обязателен | открытие и поворот изображений; файлы-картинки | MIT-CMU |
+| пакет Python `python-docx` (тянет `lxml`, `typing_extensions`) | для DOCX | абзацы, заголовки, таблицы | MIT (`lxml`: BSD-3-Clause) |
+| программа `tesseract` (5.x) и языковые данные (`eng`, при необходимости `rus` и др.) | только для OCR | движок OCR; вызывается напрямую как процесс | Apache-2.0 |
+| программа `pdftotext` (poppler) | необязательно | раскладка цифровых PDF | GPL-2.0+ (poppler); отдельная программа, не библиотека |
+| старый `.doc` | не поддерживается | сохраните как `.docx` | |
 
-There is no Python OCR wrapper package: Tesseract is run directly. Python standard library modules
-(`html.parser`, `zipfile`, `subprocess`, `hashlib`, `json`, `argparse`, ...) cover HTML, resume
-metadata and the rest. `pytesseract` was removed from the dependencies in 0.1.1.
+Обёртки вроде `pytesseract` в зависимостях нет: Tesseract вызывается напрямую. HTML, метаданные
+`--resume` и остальное работают на стандартной библиотеке Python (`html.parser`, `zipfile`,
+`subprocess`, `hashlib`, `json`, `argparse`).
 
-Without the `tesseract` binary everything else still works: text documents convert, pages that
-need OCR are marked `skipped` and listed under "pages to review".
+Без программы `tesseract` всё остальное работает: текстовые документы конвертируются, страницы,
+которым нужен OCR, получают `skipped` и попадают в список «pages to review».
 
-## Configuration
+## Настройки
 
-Priority: **explicit CLI flag -> environment variable -> built-in default**. Flags that exist
-only in the negative form (`--no-...`) do not reset values coming from the environment; there are
-also explicit positive flags (`--embedded-images`, `--rotations`, `--keep-page-numbers`,
-`--recursive`) to override an environment value on the command line.
+Приоритет: **явный флаг командной строки → переменная окружения → значение по умолчанию**.
+Флаги, у которых есть только отрицательная форма (`--no-...`), не сбрасывают значения из
+окружения. Чтобы переопределить переменную окружения на такую настройку, есть положительные флаги:
+`--embedded-images`, `--rotations`, `--keep-page-numbers`, `--recursive`.
 
-| Setting | CLI | Env | Default | Meaning |
+| Настройка | Флаг | Переменная окружения | По умолчанию | Смысл |
 |---|---|---|---|---|
-| OCR languages | `--lang` / `--ocr-lang` / `--ocr-languages` | `LOCAL_DOC_TO_MD_OCR_LANGUAGES` | `eng` | Tesseract language string, e.g. `rus+eng` |
-| tessdata folder | `--tessdata` | `LOCAL_DOC_TO_MD_TESSDATA_DIR` | Tesseract default | folder with `*.traineddata` |
-| Tesseract path | `--tesseract` | `LOCAL_DOC_TO_MD_TESSERACT_CMD` | PATH, usual install dirs | executable |
-| pdftotext path | `--pdftotext` | `LOCAL_DOC_TO_MD_PDFTOTEXT_CMD` | PATH | path, or `""` to disable |
-| render dpi | `--dpi` | `LOCAL_DOC_TO_MD_DPI` | `300` | resolution for OCR |
-| short layer limit | `--min-page-chars` | `LOCAL_DOC_TO_MD_MIN_PAGE_CHARS` | `40` | shorter layers go to OCR unless clearly readable (`min_readable_chars`, 3 chars: "Page 1" stays text) |
-| image size limit | `--min-image-px` | `LOCAL_DOC_TO_MD_MIN_IMAGE_PX` | `150` | smaller embedded images are ignored |
-| embedded images | `--no-embedded-images` / `--embedded-images` | `LOCAL_DOC_TO_MD_OCR_EMBEDDED_IMAGES=false` | on | OCR images on text-layer pages |
-| rotations | `--no-rotations` / `--rotations` | `LOCAL_DOC_TO_MD_TRY_ROTATIONS=false` | on | retry rotated when upright OCR is unusable |
-| page numbers | `--drop-page-numbers` / `--keep-page-numbers` | `LOCAL_DOC_TO_MD_KEEP_PAGE_NUMBERS=false` | keep | drop standalone page-number lines from OCR text |
-| recursion | `--no-recursive` / `--recursive` | - | on | folder runs include sub-folders |
-| resume | `--resume`, `--quick-hash` | - | off | reuse unchanged results (see below) |
+| языки OCR | `--lang` / `--ocr-lang` / `--ocr-languages` | `LOCAL_DOC_TO_MD_OCR_LANGUAGES` | `eng` | строка языков Tesseract, например `rus+eng` |
+| папка tessdata | `--tessdata` | `LOCAL_DOC_TO_MD_TESSDATA_DIR` | Tesseract по умолчанию | папка с `*.traineddata` |
+| путь к Tesseract | `--tesseract` | `LOCAL_DOC_TO_MD_TESSERACT_CMD` | PATH и обычные места установки | исполняемый файл |
+| путь к pdftotext | `--pdftotext` | `LOCAL_DOC_TO_MD_PDFTOTEXT_CMD` | PATH | путь или `""`, чтобы отключить |
+| разрешение рендера | `--dpi` | `LOCAL_DOC_TO_MD_DPI` | `300` | dpi для OCR |
+| предел короткого слоя | `--min-page-chars` | `LOCAL_DOC_TO_MD_MIN_PAGE_CHARS` | `40` | более короткий слой уходит в OCR, если не похож на читаемые слова (`min_readable_chars`, по умолчанию 3 символа: «Page 1» остаётся текстом) |
+| предел размера картинки | `--min-image-px` | `LOCAL_DOC_TO_MD_MIN_IMAGE_PX` | `150` | картинки меньше этого пропускаются |
+| картинки на страницах с текстом | `--no-embedded-images` / `--embedded-images` | `LOCAL_DOC_TO_MD_OCR_EMBEDDED_IMAGES=false` | включено | распознавать ли картинки на страницах с принятым текстовым слоем |
+| повороты | `--no-rotations` / `--rotations` | `LOCAL_DOC_TO_MD_TRY_ROTATIONS=false` | включено | пробовать ли поворот, если OCR в обычном положении не дал читаемого текста |
+| номера страниц | `--drop-page-numbers` / `--keep-page-numbers` | `LOCAL_DOC_TO_MD_KEEP_PAGE_NUMBERS=false` | оставлять | удалять ли из OCR-текста отдельные строки-номера страниц |
+| подпапки | `--no-recursive` / `--recursive` | — | включено | обходить ли подпапки при обработке папки |
+| докачка | `--resume`, `--quick-hash` | — | выкл. | повторно использовать неизменённые результаты (см. ниже) |
 
-Language names are never hard-coded: the default is `eng`, Russian is `--lang rus+eng`.
-`local-doc-to-md settings` prints the resolved values.
+Языки не зашиты в коде: по умолчанию `eng`, для русского укажите `--lang rus+eng`.
+Команда `local-doc-to-md settings` печатает итоговые значения. Остальные поля `Settings`, которые
+не вынесены в CLI: `min_layer_ratio` (доля букв среди непробельных символов, 0.35),
+`max_rotation_attempts` (3), `min_ocr_chars` (20), `keep_working_files` (False — временные
+папки конвертера удаляются).
 
-## doctor
+## Диагностика: `doctor`
 
 ```bash
 local-doc-to-md doctor
@@ -113,7 +123,12 @@ local-doc-to-md doctor --lang rus+eng --tessdata /path/to/tessdata
 local-doc-to-md doctor --json
 ```
 
-Real output on the test machine (Tesseract 5.4.0 with English data only):
+Что проверяется: версия Python; наличие пакетов `pymupdf`, `PIL`, `docx`; путь к Tesseract, его
+`--version` (код возврата), список языков из `--list-langs` (код возврата, только stdout);
+установлены ли запрошенные языки; наличие `pdftotext`. Stderr никогда не считается списком
+языков.
+
+Реальный вывод на тестовой машине (Tesseract 5.4.0, установлен только английский):
 
 ```
 local-doc-to-md 0.1.1 | doctor
@@ -133,7 +148,7 @@ Text documents (PDF with a text layer, DOCX, HTML, TXT): ready
 Images / scans: ready
 ```
 
-When the requested model is missing (`doctor --lang rus+eng` on that machine):
+Когда нужной языковой модели нет (`doctor --lang rus+eng` там же):
 
 ```
   languages installed: eng, osd
@@ -144,104 +159,141 @@ Text documents (PDF with a text layer, DOCX, HTML, TXT): ready
 Images / scans: will be skipped or reported as needing OCR
 ```
 
-Exit code 0 means text documents can be converted and OCR is ready; 1 points at the problem. A
-non-zero exit code from `tesseract --version`, `--list-langs` or recognition is treated as a
-failure; stderr is never parsed as a language list. In `--json` the `ocr` object has `available`,
-`reason` (`not-found` | `exec-error` | `langs-unknown` | `missing-langs`), `languages_known`,
-`languages_installed`, `requested_languages`, `error`.
+Код возврата 0 — текстовые документы конвертируются и OCR готов; 1 — есть проблема. Если
+`tesseract --version`, `--list-langs` или распознавание завершились с ошибкой, это считается
+сбоем. В `--json` объект `ocr` содержит поля `available`, `reason` (`not-found` | `exec-error` |
+`langs-unknown` | `missing-langs`), `languages_known`, `languages_installed`,
+`requested_languages`, `error`, `tessdata_dir`; рядом `pdftotext`, `settings`,
+`ok_for_text_documents`, `ok_for_ocr`, `problems`.
 
-## CLI
+## Командная строка
 
 ```bash
-# one file
-local-doc-to-md convert report.pdf
-local-doc-to-md convert report.pdf -o out
-
-# a folder (recursive by default), Russian OCR
-local-doc-to-md convert ./documents -o ./markdown --lang rus+eng
-
-# only the top folder
-local-doc-to-md convert ./documents -o ./markdown --no-recursive
-
-# reuse unchanged results after adding new files
-local-doc-to-md convert ./documents -o ./markdown --resume
+local-doc-to-md convert report.pdf                      # один файл -> report_md/report.pdf.md
+local-doc-to-md convert report.pdf -o out               # один файл в папку out
+local-doc-to-md convert ./documents -o ./markdown --lang rus+eng   # папка, русский OCR
+local-doc-to-md convert ./documents -o ./markdown --no-recursive   # только верхняя папка
+local-doc-to-md convert ./documents -o ./markdown --resume         # докачка после добавления файлов
 local-doc-to-md convert ./documents -o ./markdown --resume --quick-hash
-
-# settings and diagnostics
+local-doc-to-md convert ./documents -o ./markdown --json           # машиночитаемый отчёт в stdout
+local-doc-to-md convert ./documents -o ./markdown -q               # без прогресса по файлам
 local-doc-to-md settings
 local-doc-to-md doctor --json
+local-doc-to-md --version
 ```
 
-If `-o` is omitted the output goes to a sibling folder: `report_md/` for `report.pdf`, or
-`documents_md/` for the folder `documents`. The output folder may not be the source folder or lie
-inside it. Source files are opened read-only and never modified.
+Если `-o` не указан, результат пишется в соседнюю папку: `report_md/` для `report.pdf` или
+`documents_md/` для папки `documents`. Папка результата не может совпадать с исходной папкой и
+не может лежать внутри неё. Исходные файлы открываются только на чтение и никогда не изменяются.
 
-### Output layout
+Что печатает `convert` по ходу работы (пример):
+
+```
+[OK] scan.pdf | pages=1 ocr=[1] review=- | ocr_calls=1 | 0.5s
+[REVIEW] blank.pdf | pages=1 ocr=- review=[1] | ocr_calls=0 | 0.0s
+
+files=4 converted=4 up-to-date=0 errors=0 unsupported=0 | OCR calls=6 | 1.89 s
+report: ...\out\00_report.txt
+```
+
+Метки прогресса: `OK`, `REVIEW`, `ERROR`, `ERR` (файл не обработан), `SKIP` (пропущен при
+`--resume`). Код возврата: 0 — ошибок нет, 1 — были файлы со статусом `error`, 2 — неверные
+аргументы или папки.
+
+### Что лежит в папке результата
 
 ```
 markdown/
-├─ 00_report.txt          readable summary (one block per file)
-├─ 00_report.json         the same as structured data + totals
-├─ report.pdf.md          Markdown for documents/report.pdf
-├─ report.pdf.report.json per-file report (method, pages, review list, images, OCR call count)
-└─ report.pdf.meta.json   resume metadata: schema 2, source fingerprint, settings, environment, version
+├─ 00_report.txt          читаемая сводка (по блоку на файл)
+├─ 00_report.json         та же сводка данными + итоги
+├─ report.pdf.md          Markdown для documents/report.pdf
+├─ report.pdf.report.json отчёт по файлу (метод, страницы, что проверить, картинки, число вызовов OCR)
+└─ report.pdf.meta.json   метаданные для --resume: схема 2, отпечаток источника, настройки, окружение, версия
 ```
 
-Sub-folders are mirrored. Every file is written to a temp file in the output folder and moved into
-place with one atomic rename. For PDF the body is streamed page by page into a temp file; the
-header is then written into a second temp file, the body is copied there in chunks, and that file
-replaces the final Markdown - there is no reserved header area and no size limit for the header.
-An interrupted run leaves no half-written Markdown and no `.tmp_*` files; the previous outputs stay.
+Подпапки повторяются. Если у двух источников в одной папке одинаковое имя с разным расширением
+(`a.pdf` и `a.docx`), получаются `a.pdf.md` и `a.docx.md`. Каждый файл пишется во временный файл
+в папке результата и встаёт на место одним атомарным переименованием:
 
-### `--resume`
+- для PDF тело страница за страницей пишется во временный файл; затем заголовок пишется во второй
+  временный файл, тело дописывается к нему кусками, и этот файл заменяет итоговый Markdown —
+  резервной области под заголовок нет, ограничения длины заголовка нет;
+- прерванный запуск не оставляет недописанный Markdown и файлы `.tmp_*`, прежние результаты
+  остаются на месте.
 
-A file is skipped only when **all** of these match the stored `.meta.json`:
+### `--resume`: как решается, что файл можно пропустить
 
-- schema version (2), converter version;
-- source fingerprint: SHA-256 of the whole file and its size (computed once per file and reused
-  for the conversion). `--quick-hash` hashes the first 4 MiB only; size is compared separately;
-- settings fingerprint, now including `keep_page_numbers`; it does not include binary paths;
-- environment facts recorded at conversion time (`environment`): whether the requested OCR language
-  models are installed (`ocr_available`, `ocr_languages`) and whether `pdftotext` is available
-  (`pdftotext`). The Tesseract status is probed once per run, not per page;
-- Markdown, `.report.json` and `.meta.json` all exist, are readable and not empty, and the report
-  inside the metadata equals the report file.
+Файл пропускается, только когда совпадает всё сразу:
 
-So an edited file with the same name and page count is converted again; changing `--lang`,
-`--dpi`, `--drop-page-numbers` or the pdftotext availability redoes the affected files. Example:
-a scan converted with `--lang rus+eng` on a machine without the Russian model is `review`
-(`skipped`); after installing `rus.traineddata`, `--resume` converts it again. A missing or damaged
-report/metadata counts as an interrupted write and the file is converted again.
+1. версия схемы метаданных (2) и версия конвертера;
+2. отпечаток источника: SHA-256 всего файла и его размер (считается один раз на файл и
+   переиспользуется для самой конвертации). С `--quick-hash` хэшируются только первые 4 МиБ,
+   размер сравнивается отдельно;
+3. отпечаток настроек — теперь включает `keep_page_numbers`; пути к программам в него не входят;
+4. факты об окружении, записанные при конвертации (`environment`): установлены ли нужные
+   языковые модели OCR (`ocr_available`, `ocr_languages`) и доступен ли `pdftotext`
+   (`pdftotext`). Статус Tesseract проверяется один раз за запуск, не на каждой странице;
+5. Markdown, `.report.json` и `.meta.json` существуют, читаются, не пусты, и отчёт внутри
+   метаданных совпадает с отчётным файлом.
 
-## Python API
+Поэтому изменённый файл с тем же именем и числом страниц конвертируется заново; смена
+`--lang`, `--dpi`, `--drop-page-numbers` или доступности `pdftotext` переделывает затронутые
+файлы. Пример: скан, обработанный с `--lang rus+eng` на машине без русской модели, получил
+`review` (`skipped`); после установки `rus.traineddata` запуск с `--resume` конвертирует его
+заново. Пропавший или повреждённый отчёт/метаданные считаются прерванной записью — файл
+конвертируется заново.
+
+## Программный интерфейс (Python API)
 
 ```python
 from local_doc_to_md import Settings, convert_file, convert_path, render_markdown
 
-# one file, in memory
-doc = convert_file("scan.pdf")                      # Settings.from_env() by default
+# один файл, в память
+doc = convert_file("scan.pdf")                      # по умолчанию Settings.from_env()
 print(doc.status)                                   # ok | review | error
 print(doc.pages_ocr, doc.pages_review)
-print(doc.report())                                 # dict: method, pages, review kinds, images, stats
-print(render_markdown(doc)[:500])                   # header + body
+print(doc.report())                                 # словарь: method, pages, review_kinds, images, stats
+print(render_markdown(doc)[:500])                   # заголовок + тело
 
-# with explicit settings
+# со своими настройками
 s = Settings(ocr_languages="rus+eng", dpi=300, min_page_chars=40)
 doc = convert_file("scan.pdf", s)
 
-# folder -> disk
+# папка -> диск
 summary = convert_path("documents", "markdown", settings=s, resume=True)
-print(summary.ok, summary.totals)                   # totals: files, converted, up_to_date, errors, ocr_calls, seconds
+print(summary.ok, summary.totals)                   # files, converted, up_to_date, errors, ocr_calls, seconds
 for o in summary.outcomes:
     print(o.kind, o.source, o.report.get("status"), o.report.get("pages_review"))
 ```
 
-`convert_path(..., resume=False, full_hash=True, recursive=True, on_result=callback)` accepts an
-optional progress callback.
+### Публичные функции и классы
 
-## Markdown format and report
+| Имя | Где | Что делает |
+|---|---|---|
+| `Settings` | `local_doc_to_md` | неизменяемая датакласс-настройка. `Settings.from_env(env=None)` читает переменные `LOCAL_DOC_TO_MD_*`; `.merge(**overrides)` накладывает явные значения; `.fingerprint()` — словарь настроек, влияющих на результат (без путей к программам) |
+| `convert_file(path, settings=None)` | `local_doc_to_md` | конвертирует один файл в память, возвращает `ConvertedDocument`. Обычные проблемы (повреждённый PDF, нет OCR) возвращаются через `.status`/`.error`, исключение не бросается |
+| `convert_path(path, out=None, *, settings=None, recursive=True, resume=False, full_hash=True, on_result=None)` | `local_doc_to_md` | конвертирует файл или дерево папок на диск, возвращает `RunSummary`. `on_result` — необязательный обратный вызов `on_result(Outcome)` |
+| `render_markdown(doc)` | `local_doc_to_md` | полный Markdown (заголовок + тело) для результата `convert_file` |
+| `ConvertedDocument` | `result` | результат одного файла: `source_name`, `source_ext`, `size_bytes`, `status`, `method`, `note`, `notes`, `error`, `rows` (строки страниц), `blocks` (картинки DOCX), `stats`, `body`; свойства `pages_ocr`, `pages_review`, `images_ok`; `.report()` — словарь для JSON |
+| `PageRow`, `Block`, `Stats` | `result` | строка страницы (`number`, `kind`, `chars`, `source`, `detail`, `blocks`), блок OCR вставки, счётчики (`ocr_calls`, `ocr_pages`, `layer_pages`, `pages`) |
+| `Outcome`, `RunSummary` | `convert` | результат по файлу в папке (`kind`: `converted` / `up-to-date` / `error`, `source`, `output`, `report`, `reason`, `seconds`) и итог запуска (`out_dir`, `ok`, `outcomes`, `totals`, `report_path`) |
+| `markdown_header(doc)`, `report_text(...)` | `convert` | заголовок Markdown и текст `00_report.txt` |
+| `OCR`, `OCRStatus`, `OCRUnavailable`, `check(settings)`, `clean_ocr(text, keep_page_numbers=True)` | `ocr` | обёртка Tesseract: `OCR.recognize(путь)` (при сбое — `OCRUnavailable`; пустая строка = движок отработал, текста нет), `OCR.cleanup()`, `OCR.status`, `OCR.available`, `OCR.language_available()`; `check()` — статус для `doctor`; `clean_ocr` — нормализация пробелов без удаления коротких строк и дат |
+| `PdfConverter`, `DocxConverter`, `html_to_markdown` | `pdf`, `docx_conv`, `html_conv` | конвертеры по форматам (пишут в поток); `assess_layer`, `text_likeness`, `rank_ocr`, `usable`, `layout_text`, `find_pdftotext` — вспомогательные функции PDF |
+| `SCHEMA_VERSION`, `sha256_file`, `fingerprint`, `settings_key`, `check_existing`, `atomic_write_text`, `atomic_write_json` | `storage` | отпечатки, ключ настроек, атомарная запись, проверка готового результата |
 
-Digital page and scanned page in one file:
+Коды статуса документа: `ok`, `review`, `error`. `review` значит одно из двух:
+
+- страница требует проверки — её тип не `layer`, `ocr` или `empty-layer`, плюс страницы
+  `ocr-short`;
+- картинке нужен OCR, но она не распознана — `image-short`, `image-empty`, `image-failed`,
+  `skipped-no-ocr`.
+
+С `--no-embedded-images` картинки намеренно не распознаются и `review` не вызывают.
+
+## Формат Markdown и отчёт
+
+Цифровая страница и скан в одном файле:
 
 ```markdown
 # scan.pdf
@@ -271,36 +323,44 @@ Total amount 12500 EUR
 Prepared for example use
 ```
 
-Markers in the Markdown:
+Маркеры в Markdown:
 
-- `_[Page N: OCR (Tesseract ..., dpi ...) - <reason>. Verify against the original.]_` - page OCR
-- `_[Image K on page N (...) - OCR of the visible part of the page, dpi 300. ...]_` - image OCR
-- `_[Page N: empty page - no text layer, no images, no vector drawings; OCR found no text]_`
-- `_[Page N: OCR returned no text, but the page contains vector drawing(s) (path) - it is NOT proven to be blank. ...]_`
-- `_[... The rejected text layer is shown below for MANUAL CHECKING ONLY ...]_` followed by
-  `#### Unconfirmed text layer, page N - manual check required` and a fenced block
-- `_[Page N: OCR is unavailable (...)]_`, `_[Page N: OCR failed (...)]_`, `_[Page N: the page could not be processed (...)]_`
-- `_[Image K on page N: could not be read (...)]_`, `... OCR returned no text ...`
+| Маркер | Что значит |
+|---|---|
+| `_[Page N: OCR (Tesseract ..., dpi ...) - <причина>. Verify against the original.]_` | страница распознана целиком |
+| `_[Image K on page N (...) - OCR of the visible part of the page, dpi 300. ...]_` | распознана картинка на странице с текстовым слоем (или её видимая часть) |
+| `_[Page N: empty page - no text layer, no images, no vector drawings; OCR found no text]_` | подтверждённая пустая страница |
+| `_[Page N: OCR returned no text, but the page contains vector drawing(s) (path) - it is NOT proven to be blank. ...]_` | на странице есть векторные рисунки, текст не найден |
+| `_[... The rejected text layer is shown below for MANUAL CHECKING ONLY ...]_` и далее `#### Unconfirmed text layer, page N - manual check required` | отклонённый слой, сохранён для ручной сверки |
+| `_[Page N: OCR is unavailable (...)]_`, `_[Page N: OCR failed (...)]_`, `_[Page N: the page could not be processed (...)]_` | OCR недоступен, упал или страница не обработалась |
+| `_[Image K on page N: could not be read (...)]_`, `... OCR returned no text ...` | проблема с картинкой |
 
-Page kinds in the report: `layer` (text layer), `ocr` (OCR text accepted), `ocr-short` (shorter
-than `min_ocr_chars`, kept), `unreadable` (OCR text not plausible), `review` (OCR text but
-pictures/vector drawings present), `empty`, `empty-layer`, `ocr-failed` (engine failure),
-`failed`, `skipped` (OCR unavailable; the rejected layer is kept for manual checking if any).
+Типы страниц в отчёте (поле `kind`):
 
-Document status: `ok`, `review`, `error`. `review` means: a page needs a look (any page kind other
-than `layer`, `ocr`, `empty-layer`, or an `ocr-short` page), or an embedded image needs OCR but was
-not recognised (`image-short`, `image-empty`, `image-failed`, `skipped-no-ocr`). With
-`--no-embedded-images` images are deliberately not OCR-ed and do not cause `review`.
-The per-file JSON report then contains `"images_ok": false`, `"images_note"`, the `images` list
-(`status`: `recognised` | `short` | `no-text` | `failed` | `ocr-unavailable` | `covered`) and a
-top-level `note`.
+| `kind` | Значение |
+|---|---|
+| `layer` | текст из текстового слоя (принят) |
+| `ocr` | текст OCR принят |
+| `ocr-short` | текст OCR короче `min_ocr_chars` — сохранён, помечен |
+| `unreadable` | текст OCR не похож на читаемый |
+| `review` | на странице есть картинки или векторные рисунки, а OCR текста не нашёл |
+| `empty` | подтверждённая пустая страница |
+| `empty-layer` | принятый слой состоит только из пробелов |
+| `ocr-failed` | сбой движка OCR |
+| `failed` | страница не обработалась |
+| `skipped` | нужен OCR, но он недоступен (отклонённый слой сохранён для ручной проверки) |
 
-`00_report.txt` example (real run on the synthetic suite):
+Статусы картинок (поле `images` в отчёте): `recognised`, `short` (`image-short`), `no-text`
+(`image-empty`), `failed` (`image-failed`), `ocr-unavailable` (`skipped-no-ocr`), `covered`.
+Если какая-то картинка входит в проблемные, в JSON-отчёте появляются `"images_ok": false`,
+`"images_note"` и общий `"note"`.
+
+Пример `00_report.txt` (реальный прогон 0.1.1 на синтетическом наборе из шести файлов):
 
 ```
-local-doc-to-md 0.1.0 | ocr_languages=eng dpi=300 min_page_chars=40 try_rotations=True ocr_embedded_images=True
+local-doc-to-md 0.1.1 | ocr_languages=eng dpi=300 min_page_chars=40 try_rotations=True ocr_embedded_images=True
 
-TOTAL: files=10 converted=10 up-to-date=0 errors=0 | OCR calls=7 | 2.50 s
+TOTAL: files=6 converted=6 up-to-date=0 errors=0 | OCR calls=8 | 2.15 s
 
 ok | digital_multi.pdf | text layer: 3 pages | digital_multi.pdf.md
     pages with OCR: none
@@ -311,88 +371,119 @@ review | empty.pdf | not extracted: 1 page | empty.pdf.md
 ok | mixed.pdf | text layer: 1 page; OCR of 1 embedded image | mixed.pdf.md
     pages with OCR: none
     pages to review: none
+ok | scan.png | OCR of an image file (Tesseract) | scan.png.md
+    note: OCR of an image file - verify against the original
 ok | scan_1page.pdf | OCR: 1 page | scan_1page.pdf.md
     pages with OCR: 1
     pages to review: none
+ok | table.docx | python-docx (paragraphs, tables); OCR of 1 embedded image(s) | table.docx.md
 ```
 
-## Local guarantee
+Строки `note: ... embedded image(s) need OCR but were not recognised ...` появляются у файла,
+если картинка не распознана (см. выше).
 
-The package contains no LLM calls, no HTTP client and no telemetry. The only external programs it
-starts are `tesseract` and (optionally) `pdftotext`, both local binaries. HTML is parsed with the
-standard-library parser without fetching anything, including external styles, images or scripts.
-Files are opened read-only; outputs are written under the chosen `-o` folder only.
+## Локальность
 
-## Tested environment and test suite
+В пакете нет обращений к LLM, HTTP-клиента и телеметрии. Внешние программы, которые он запускает:
+`tesseract` и (необязательно) `pdftotext`, обе локальные. HTML разбирается стандартным парсером
+без загрузки чего-либо, включая внешние стили, картинки и скрипты. Исходные файлы открываются
+только на чтение; результаты пишутся только в папку, указанную в `-o`.
 
-Measured on Windows 11, Python 3.12.4, PyMuPDF 2.2, Pillow 12.3.0, python-docx 1.2.0,
-Tesseract 5.4.0 (English model), pdftotext 4.00:
+## Проверенное окружение и тесты
+
+Измерено на Windows 11, Python 3.12.4, PyMuPDF 2.2, Pillow 12.3.0, python-docx 1.2.0,
+Tesseract 5.4.0 (английская модель), pdftotext 4.00:
 
 ```bash
 pip install -e .[dev]
-pytest            # 74 passed, 2 skipped (POSIX-only fake-tesseract script tests)
+pytest            # 74 passed, 2 skipped (тесты с POSIX-заглушкой tesseract)
 ```
 
-| Test group | What is verified |
+| Набор тестов | Что проверяется |
 |---|---|
-| `tests/test_formats.py` | digital PDF stays on the text layer with 0 OCR calls; page numbers preserved; short readable layer is text, not a scan; empty page; DOCX table -> Markdown table; HTML ignores scripts/styles and converts tables; TXT UTF-8 and CP1251; `pdftotext -layout` columns |
-| `tests/test_ocr_pdf.py` | scan page = exactly 1 Tesseract call (the full-page image is not OCR-ed again); rotations; rotated PDF scan; mixed page = text layer + OCR of the embedded image only; embedded images can be switched off; DOCX embedded image OCR; missing Tesseract does not block text files |
-| `tests/test_no_ocr.py` | text pages never call OCR; scan pages without Tesseract are `skipped`; rotations not tried for good upright text, tried for gibberish; `pdftotext` failure and page-count mismatch are reported and PyMuPDF is used |
-| `tests/test_resume_cli.py` | `--resume` skips unchanged files; detects a changed source (same name, same page count, restored mtime); settings changes; `--quick-hash`; output overlap rejected; corrupt PDF -> `error`; CLI `convert`/`doctor`/`settings` |
-| `tests/test_regressions_011.py` | 0.1.1 fixes: Cyrillic file name and a 200-page scan (header > 800 chars) keep `## Page 1`; header > 4000 chars; atomic publish from header + chunked body; HTML empty cells, cell with paragraphs/`<br>`, nested table; DOCX identical rows kept; short image OCR kept and flagged (PDF and DOCX); rejected layer kept and marked when OCR is missing or fails; Tesseract exit codes and stderr not parsed as languages; unique temp folders and cleanup after error/timeout; vector page vs blank page; image OCR failure / unavailable -> `review` + JSON; CLI flags vs environment; `keep_page_numbers` in the key; resume after a language model appears; resume when pdftotext is toggled; Tesseract probe once per run; quick hash reads 4 MiB only and the file is hashed once; missing/corrupt outputs and interrupted writes; blank page inside `pdftotext` output; layout preferred when words are equal; no temp folder left when a PDF cannot be opened |
+| `tests/test_formats.py` | цифровой PDF остаётся на текстовом слое без вызовов OCR; номера страниц сохраняются; короткий читаемый слой — текст, а не скан; пустая страница; таблица DOCX → таблица Markdown; HTML игнорирует скрипты/стили и превращает таблицы; TXT в UTF-8 и CP1251; колонки `pdftotext -layout` |
+| `tests/test_ocr_pdf.py` | страница-скан = ровно 1 вызов Tesseract (картинка страницы не распознаётся заново); повороты; повёрнутый сканированный PDF; смешанная страница = текстовый слой + OCR только картинки; картинки можно отключить; OCR картинки в DOCX; без Tesseract текстовые файлы не блокируются |
+| `tests/test_no_ocr.py` | текстовые страницы не вызывают OCR; сканы без Tesseract получают `skipped`; повороты не пробуются для хорошего текста и пробуются для бессмыслицы; сбой `pdftotext` и расхождение числа страниц выводятся в отчёт, текст берётся из PyMuPDF |
+| `tests/test_resume_cli.py` | `--resume` пропускает неизменённые файлы; замечает изменённый источник (то же имя, то же число страниц, восстановленное время изменения); смена настроек; `--quick-hash`; запрет пересечения папок; повреждённый PDF → `error`; CLI `convert`/`doctor`/`settings` |
+| `tests/test_regressions_011.py` | исправления 0.1.1: кириллическое имя и скан на 200 страниц (заголовок > 800 символов) сохраняют `## Page 1`; заголовок > 4000 символов; атомарная публикация из заголовка и тела кусками; пустые ячейки HTML, ячейка с абзацами/`<br>`, вложенная таблица; одинаковые строки DOCX остаются; короткий OCR картинки сохраняется и помечается (PDF и DOCX); отклонённый слой сохраняется и помечается, когда OCR нет или он упал; коды возврата Tesseract и stderr не считается языками; отдельная временная папка на вызов и её удаление после ошибки/тайм-аута; векторная страница против пустой; сбой/недоступность OCR картинки → `review` и JSON; флаги CLI против окружения; `keep_page_numbers` в ключе; повтор после появления русской модели; повтор при переключении pdftotext; проверка Tesseract раз за запуск; быстрый хэш читает только 4 МиБ, файл хэшируется один раз; пропавшие/повреждённые результаты и прерывание записи; пустая страница внутри вывода `pdftotext`; раскладка предпочитается при одинаковых словах; после неудачного открытия PDF не остаётся временной папки |
 
-### Benchmark on the synthetic suite
+### Замер на синтетическом наборе
 
-Ten generated files (3-page digital PDF, 3-page scan with one upside-down page, 1-page scan,
-1-page scan as PNG, mixed page, short-layer page, empty page, DOCX with a table, HTML, TXT):
+Десять сгенерированных файлов (цифровой PDF на 3 страницы, скан на 3 страницы с одной
+перевёрнутой, скан на 1 страницу, скан-PNG, смешанная страница, страница с коротким текстом,
+пустая страница, DOCX с таблицей, HTML, TXT):
 
-| Run | Files | Converted | OCR calls | Time |
+| Запуск | Файлов | Конвертировано | Вызовов OCR | Время |
 |---|---|---|---|---|
-| cold | 10 | 10 | 7 | 2.5 s |
-| `--resume`, nothing changed | 10 | 0 | 0 | 0.00 s |
+| первый (холодный) | 10 | 10 | 7 | 2,5 с |
+| `--resume`, ничего не изменилось | 10 | 0 | 0 | 0,00 с |
 
-The empty page finished with status `review` (no text layer, no images, nothing to OCR). These numbers
-are only for this machine and these synthetic files; they are not a promise about real scans.
+Пустая страница завершилась со статусом `review`. Цифры относятся только к этой машине и этим
+синтетическим файлам; для реальных сканов это не обещание скорости.
 
-## Limitations
+## Ограничения
 
-- Legacy `.doc`, `.rtf`, `.xlsx`, `.odt`, `.eml` are listed in the report as unsupported (save as `.docx`).
-- Scanned tables are returned as plain OCR text; structure is not reconstructed.
-- Mixed-language pages rely on Tesseract's language string (`rus+eng` etc.); only installed models are used.
-- Encrypted PDFs that need a password and damaged PDFs are reported as `error`.
-- The rotation retry uses word-shape heuristics; a page can still come out rotated if the upright
-  gibberish happens to look like words. Inspect the page image or rotate the PDF first.
-- `--quick-hash` only hashes the first 4 MiB (plus size), so a change deep inside a big file can be missed.
-- An embedded image that is fully hidden behind accepted text-layer text is `covered` and not OCR-ed.
-- A page inside the file that is blank is `empty`; `pdftotext` output is split so its trailing form
-  feed belongs to the last page, not to an extra page.
-- Output names: `<name>.md`, `<name>.report.json`, `<name>.meta.json`. Two sources with the same stem
-  in one folder (e.g. `a.pdf` and `a.docx`) get `a.pdf.md` / `a.docx.md`.
-- Tested only on Windows 11 with the versions above. Linux and macOS were not run.
-- No GitHub Actions workflow is included; see [ROADMAP.md](ROADMAP.md).
+- `.doc`, `.rtf`, `.xlsx`, `.odt`, `.eml` попадают в отчёт как неподдерживаемые (сохраните как `.docx`).
+- Таблицы на сканах возвращаются обычным текстом OCR, структура не восстанавливается.
+- Смешанные языки страницы зависят от строки языков Tesseract (`rus+eng` и т. п.); используются
+  только установленные модели.
+- Зашифрованные PDF с паролем и повреждённые PDF дают `error`.
+- Повтор по повороту опирается на эвристику; страница может остаться повёрнутой, если перевёрнутый
+  текст похож на слова. Откройте изображение страницы или поверните PDF и запустите снова.
+- `--quick-hash` хэширует только первые 4 МиБ (плюс размер), поэтому изменение глубоко внутри
+  большого файла может не заметиться.
+- Картинка, целиком закрытая принятым текстом слоя, получает `covered` и не распознаётся.
+- Пустая страница внутри файла получает `empty`; вывод `pdftotext` делится так, что конечный
+  перевод страницы относится к последней странице, а не к лишней.
+- Имена выходных файлов: `<имя>.md`, `<имя>.report.json`, `<имя>.meta.json`.
+- Проверено только на Windows 11 с указанными версиями; Linux и macOS не запускались.
+- Сценария GitHub Actions нет; команды для запуска есть в этом README и в [ROADMAP.md](ROADMAP.md).
 
-## Troubleshooting
+## Частые проблемы
 
-| Symptom | Cause | Fix |
+| Симптом | Причина | Что делать |
 |---|---|---|
-| `OCR: NOT ready - tesseract executable not found` | Tesseract is not on PATH | install Tesseract, or pass `--tesseract C:\...\tesseract.exe` / `--tessdata <folder>` |
-| `OCR: NOT ready - language model(s) not found: rus` | the model is not installed | install `rus.traineddata` (e.g. `tesseract-ocr-rus`), point `--tessdata` to its folder |
-| scan pages become `skipped` | OCR unavailable or language model missing (`doctor` shows it) | see above |
-| pages with a rejected text layer show "MANUAL CHECKING ONLY" | the layer was unreadable and OCR found nothing | look at the page image; the kept layer is not reliable text |
-| a picture is listed as `image-short` | OCR of the picture gave only a few characters | kept on purpose; compare with the original |
-| `pdftotext is not installed` note in the report | poppler is missing; text layer taken from PyMuPDF | install poppler or ignore the note |
-| `error: output folder must not overlap the source folder` | `-o` points inside the input folder | choose another `-o` |
-| `--resume` redoes files | source, settings, environment, version or schema changed; or an output file is missing/damaged | expected; nothing to fix |
-| PowerShell/cmd shows garbled Cyrillic | console code page | `chcp 65001` or set `PYTHONUTF8=1` |
+| `OCR: NOT ready - tesseract executable not found` | Tesseract не в PATH | установить Tesseract или указать `--tesseract C:\...\tesseract.exe` / `--tessdata <папка>` |
+| `OCR: NOT ready - language model(s) not found: rus` | нет языковой модели | установить `rus.traineddata` (например `tesseract-ocr-rus`), указать `--tessdata` на его папку |
+| страницы-сканы стали `skipped` | OCR недоступен или нет языковой модели (видно в `doctor`) | см. выше |
+| у отклонённого слоя пометка «MANUAL CHECKING ONLY» | слой нечитаем, а OCR ничего не нашёл | посмотреть изображение страницы; сохранённый слой — не надёжный текст |
+| картинка указана как `image-short` | OCR картинки дал несколько символов | сохранено намеренно; сверьте с оригиналом |
+| примечание `pdftotext is not installed` | нет poppler; слой берётся из PyMuPDF | установить poppler или не обращать внимания |
+| `error: output folder must not overlap the source folder` | `-o` указывает внутрь входной папки | выбрать другую `-o` |
+| `--resume` переделывает файлы | изменился источник, настройки, окружение, версия или схема; либо пропал/повредился выходной файл | это ожидаемо; ничего делать не нужно |
+| в PowerShell/cmd «кракозябры» вместо кириллицы | кодовая страница консоли | `chcp 65001` или переменная `PYTHONUTF8=1` |
 
-## License
+## Что ещё нужно сделать, чтобы улучшить программу
 
-**AGPL-3.0-or-later** - see [LICENSE](LICENSE). The licence is compatible with PyMuPDF's AGPL terms:
-whoever distributes or runs a modified version as a network service must publish the source. Artifex
-also sells a commercial PyMuPDF licence if AGPL is not acceptable for a particular use.
+Краткий список; подробнее — в [ROADMAP.md](ROADMAP.md). Новые форматы, тяжёлые модели, облачные
+API и телеметрию добавлять не планируется.
 
-Dependencies keep their own licences (table above): `pymupdf` AGPL-3.0 / commercial, `Pillow` MIT-CMU,
-`python-docx` MIT, `lxml` BSD-3-Clause, Tesseract Apache-2.0, poppler `pdftotext` GPL (separate
-program, called via a process, not linked). `pytesseract` is no longer a dependency.
-The code was written for this repository; no third-party source files were copied. Tesseract language
-models are installed by the user and are not part of the repository.
+1. **Кэш OCR одинаковых картинок.** Один и тот же штамп или шапка на сотнях страниц сейчас
+   распознаётся каждый раз. Кэш по хэшу отрендеренной области сэкономит вызовы Tesseract на
+   длинных документах.
+2. **Ускорить поиск масок в PDF.** `PdfConverter._is_soft_mask` перебирает все xref для каждой
+   картинки-кандидата. Стоит один раз на документ собрать набор xref-масок.
+3. **Выборочный повтор `review`.** Флаг вроде `--redo-review`, который переделывает только файлы
+   со статусом `review` — например, после установки лучшей языковой модели или доработки
+   эвристик OCR. Сейчас `--resume` переделывает файл при смене окружения, настроек, источника
+   или версии.
+4. **CI (GitHub Actions).** Запуск `pytest` на Windows с Tesseract и проверка на Linux; сейчас
+   Linux и macOS не проверялись.
+5. **Перевод служебных строк.** Заголовок Markdown, маркеры страниц и отчёты сейчас на английском
+   языке (так задумано для совместимости с инструментами); при необходимости — русская
+   локализация вывода.
+6. **Извлечение структуры из сканов** (таблицы, колонки) и **поддержка `.xlsx`/`.odt`** — вне
+   плана 0.1.1, только если появится запрос.
+
+## Лицензия
+
+**AGPL-3.0-or-later** — см. [LICENSE](LICENSE). Лицензия совместима с условиями AGPL у PyMuPDF:
+тот, кто распространяет или запускает изменённую версию как сетевой сервис, обязан опубликовать
+исходный код. Artifex также продаёт коммерческую лицензию PyMuPDF, если AGPL не подходит для
+конкретного применения.
+
+Зависимости сохраняют свои лицензии (таблица выше): `pymupdf` AGPL-3.0 / коммерческая, `Pillow`
+MIT-CMU, `python-docx` MIT, `lxml` BSD-3-Clause, Tesseract Apache-2.0, poppler `pdftotext` GPL
+(отдельная программа, вызывается процессом, не компонуется). `pytesseract` больше не входит в
+зависимости. Код написан для этого репозитория; сторонние исходные файлы не копировались.
+Языковые модели Tesseract устанавливает пользователь, в репозиторий они не входят.
