@@ -30,7 +30,11 @@ Python 3.10+ (tested with 3.12 on Windows 11; other platforms were not tested).
 
 ```bash
 pip install "git+https://github.com/sadovnikovv/local-doc-to-md.git"
+# with the test dependencies:
+pip install "local-doc-to-md[dev] @ git+https://github.com/sadovnikovv/local-doc-to-md.git"
 ```
+
+(`pip install "git+URL[dev]"` does not work: pip passes `[dev]` to git; use the PEP 508 form above.)
 
 For development from a clone:
 
